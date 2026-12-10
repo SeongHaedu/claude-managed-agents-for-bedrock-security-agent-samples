@@ -2,16 +2,33 @@ English | [Japanese](README_JA.md)
 
 # Claude Managed Agents for Amazon Bedrock: Security Agent Samples
 
+Review a small Python application through investigation and separate verification sessions, then save JSON and Markdown reports. Built with `AnthropicBedrock` 2.16.0, AgentCore Runtime V2, and read-only S3 Skills.
+
 > [!NOTE]
-> This is a personal sample, not an AWS-supported distribution. See [verification](docs/VERIFICATION.md) for the checks performed and their scope.
+> Personal sample, not an AWS-supported distribution. Original prompts and Skills; no Claude Security plugin required.
 
-Review a small Python application with Claude Managed Agents for Amazon Bedrock. An investigation session reads the source and proposes findings. Separate verification sessions examine each candidate and attempt a bounded reproduction. A local Python controller validates the results and writes JSON and Markdown reports.
+## Review workflow
 
-The tools run in Amazon Bedrock AgentCore Runtime V2, in a VPC with no Internet gateway or NAT route. S3 supplies the original review Skill and source through a read-only mount. CloudFormation prepares the network, IAM roles, ECR repository, and S3 buckets, then creates the runtime after the image is ready.
+![Investigation, per-candidate verification, and controller-managed validation and report storage (Japanese slide)](docs/images/example-security-scan.png)
 
-This repository includes SQL injection and path traversal exercises with safe counterparts. They use synthetic data, in-memory SQLite, and temporary files. They do not start a web server. The Skill and controller are original sample implementations; the Claude Security plugin is not included or required.
+The slide illustrates the design. This sample reads JSON from agent responses instead of the custom-tool submission shown in the slide.
 
-## Overview and architecture
+| Component | Responsibility |
+|---|---|
+| CMA for Bedrock | Model/tool loop and conversation history |
+| AgentCore Runtime V2 | Separate tool environments for investigation and verification; shared IAM role and source access |
+| Local controller | Parallelism, deadlines, message/event correlation, schema/source/evidence validation, saved resource IDs and reports |
+
+Fixtures cover SQL injection and path traversal with safe counterparts, synthetic data, in-memory SQLite, and temporary files. No web server starts. Findings require human review.
+
+## Private tool environment
+
+![Prompt injection and code execution risks, with unwanted Internet egress removed (Japanese slide)](docs/images/security-closed-why.png)
+
+Isolated subnets have no NAT/IGW route. Tools access AWS services through endpoints; S3 mounts `skills/*` read-only at `/mnt/skills`. Read file content still reaches the model; protect reports and logs too. AgentCore Gateway is not deployed.
+
+<details>
+<summary>Sample network diagram</summary>
 
 ```mermaid
 flowchart LR
@@ -28,22 +45,10 @@ flowchart LR
     CLI -->|"validated reports"| RESULT["S3 results bucket"]
 ```
 
-The investigation and verification sessions each get their own conversation and tool environment. The controller limits parallel verification sessions, correlates events with the accepted user message, and records returned resource IDs for cleanup. Model verdicts and tool transcripts are evidence for a person to inspect; separate sessions do not guarantee correctness.
+</details>
 
-The controller uses `AnthropicBedrock` from `anthropic[bedrock]==2.16.0` to create agents and sessions, send messages, and stream events. The SDK handles AWS request signing and event decoding. The application handles turn deadlines, completion checks, and report validation; SDK automatic retries are disabled with `max_retries=0`.
-
-| Responsibility | Implementation |
-|---|---|
-| Model/tool loop and conversation history | Claude Managed Agents for Amazon Bedrock. |
-| Shell and file tools | The official tool runner in your Runtime V2 container. |
-| Source access | Native `s3_mount` Skill at `/mnt/skills`; source is `/mnt/skills/repository`. |
-| Network boundary | Isolated route tables, service endpoints, HTTPS egress, and an S3 bucket policy requiring the designated endpoint for reads. |
-| Findings and verification | Original Skill plus a controller-created verifier session per candidate. |
-| Report validation and storage | Controller checks schemas, source locations/hashes, and event evidence; writes local files and optionally S3. |
-
-The model receives file content read by its tools. “Private VPC” describes the tool environment's network path; it does not mean that inspected text stays only in that container. Gateway is an extension point for business APIs and is not needed for this source-only exercise.
-
-## Structure
+<details>
+<summary>Repository structure</summary>
 
 ```text
 .
@@ -55,23 +60,27 @@ The model receives file content read by its tools. “Private VPC” describes t
 ├── schemas/               Finding, verification, and report JSON schemas
 ├── src/cma_security/      AnthropicBedrock SDK adapter, session orchestration, validation, and CLI
 ├── tests/                 Local regression tests; never uploaded to the agent
-├── docs/                  Verification scope and sources
+├── docs/                  Sources and slide images
 └── local/, results/       Private build inputs and run evidence (gitignored)
 ```
 
+</details>
+
 ## Prerequisites
 
-- Python 3.11 or later, AWS CLI v2, Docker with Buildx, and `ar` for extracting the FUSE package.
-- An AWS profile that supplies IAM role credentials. CMA refuses IAM user/root credentials. No Anthropic API key is used.
-- A Region and two Availability Zone IDs supported by Runtime V2, plus access to the selected Claude inference profile. The walkthrough uses `us-west-2`, `usw2-az1`, and `usw2-az2`.
-- Deployment permissions for CloudFormation, VPC/endpoints, IAM and role passing, S3, ECR, and AgentCore Runtime. The generated caller policy is for running the controller, not provisioning infrastructure.
-- The official Linux ARM64 tool-runner distribution, acquired under its own license.
+| Requirement | Details |
+|---|---|
+| Local tools | Python 3.11+, AWS CLI v2, Docker Buildx, `ar` |
+| Credentials | IAM role profile; CMA rejects IAM user/root credentials; no Anthropic API key |
+| AWS access | AgentCore Runtime V2 Region/AZs and the selected Claude inference profile |
+| Deployment role | CloudFormation, VPC/endpoints, IAM/PassRole, S3, ECR, AgentCore Runtime |
+| Image inputs | Official Linux ARM64 tool runner under its own license |
 
-Check current [preview availability and limitations](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-limitations.html) and [charges](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html#claude-managed-agents-bedrock-charges). AWS resource creation and model calls incur charges.
+Use the [User Guide](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html) for current preview availability, limits, and charges.
 
-## Environment and configuration
+## Environment
 
-Run commands from this repository's root. Choose a unique stack and runtime name for each deployment.
+Run from the repository root. Use unique stack and AgentCore Runtime names per deployment.
 
 ```bash
 python3 -m venv .venv
@@ -85,7 +94,7 @@ mkdir -p local results
 aws sts get-caller-identity
 ```
 
-## Step 1: Create the prerequisite resources
+## Step 1: Foundation
 
 ```bash
 scripts/deploy.sh foundation \
@@ -96,13 +105,13 @@ scripts/deploy.sh foundation \
   --output local/stack-outputs.json
 ```
 
-This stack creates two isolated subnets, Bedrock/ECR/Logs/STS interface endpoints, an S3 gateway endpoint, source/results buckets, an immutable ECR repository, runtime/session roles, and an attachable caller policy. It does not create a runtime before an image exists.
+CloudFormation creates the VPC/subnets/endpoints, source/results buckets, immutable ECR repository, session/tool-runner roles, and attachable caller policy. AgentCore Runtime is created in Step 3.
 
-The runtime role reads only `skills/*` in the source bucket and connects to CMA. It cannot write reports or change IAM/network configuration. The source bucket refuses `GetObject` outside its S3 endpoint, including administrator reads; authorized operator uploads and cleanup remain possible.
+The tool-runner role reads only `skills/*` and connects to CMA; it cannot write reports or change IAM/network settings. Source reads outside the designated S3 endpoint are denied, including administrator reads. Authorized uploads and cleanup remain possible.
 
-## Step 2: Prepare and build the tool-runner image
+## Step 2: Tool-runner image
 
-On a preparation host with Internet access, download the [official tool-runner ZIP](https://docs.aws.amazon.com/bedrock/latest/userguide/samples/claude-managed-agents-tool-runner.zip) and extract it under `local/tool-runner/`. Keep its `LICENSE`, `NOTICE`, and `THIRD-PARTY-NOTICES`. The following example assumes the ARM64 binary is at `local/tool-runner/bin/cma-tool-runner-linux-arm64`; adjust the directory if the archive has a parent folder.
+On an Internet-connected preparation host, extract the [official ZIP](https://docs.aws.amazon.com/bedrock/latest/userguide/samples/claude-managed-agents-tool-runner.zip) into `local/tool-runner/`, retaining `LICENSE`, `NOTICE`, and `THIRD-PARTY-NOTICES`. Adjust the path below if the archive has a parent folder.
 
 ```bash
 python scripts/prepare-mountpoint.py --output local/mountpoint
@@ -121,13 +130,16 @@ scripts/stage-assets.sh \
 scripts/build-image.sh --assets local/image-assets --tag cma-security-review:local
 ```
 
-`prepare-mountpoint.py` verifies pinned archive checksums. The binary hashes above record the locally acquired inputs; they are not an independent signature verification of the runner release. Staging checks ELF architecture, preserves notices, saves the base image, and writes a checksummed inventory.
+| Phase | Key points |
+|---|---|
+| Preparation | Verify pinned dependency archive checksums, record binary hashes, check ARM64 ELF, save the base image and notices |
+| Isolated build | Transfer all of `local/image-assets`; run `build-image.sh`; COPY-only Dockerfile and `--network=none` smoke test |
+| Builder selection | Current Docker context's `docker` driver; use `--builder NAME` if needed |
+| Execution | Root supervisor mounts FUSE; model-invoked tools use UID/GID `65534:65534` and the tool-runner role |
 
-For an isolated builder, transfer the complete `local/image-assets` directory through your approved artifact path, then run only `build-image.sh`. You can mirror the pinned Python base into private ECR before preparation. The final Dockerfile performs only `COPY` operations; it runs no `apt`, `pip`, GitHub download, or AWS credential-bearing command. The build selects the current Docker context's `docker` driver and includes a `--network=none` smoke test. Use `--builder NAME` if that builder has another name. The private assets may contain licensed binaries; do not commit or publish them.
+Local runner hashes do not verify its release signature. Keep licensed bundles private. See [image inputs and licenses](container/THIRD_PARTY.md) for offline preparation and private-ECR mirroring.
 
-The supervisor starts as root to establish FUSE mounts; `--tool-user=65534:65534` drops model-invoked tools to a non-root user. Bash still has the capabilities of that user and runtime role. The prompt is not a command sandbox.
-
-## Step 3: Publish the image and create Runtime V2
+## Step 3: AgentCore Runtime and inputs
 
 ```bash
 scripts/deploy.sh runtime \
@@ -141,13 +153,13 @@ scripts/upload-inputs.sh \
   --output local/upload-manifest.json
 ```
 
-The runtime phase pushes the local image to the foundation's ECR repository and creates the `"$STACK-runtime"` stack using its digest and `PlatformVersion: V2`. For an already published image, use `--image-uri <repository-uri>@sha256:<digest>`.
+Deploys the ECR image by digest to `"$STACK-runtime"` with `PlatformVersion: V2`. For an existing image, use `--image-uri <repository-uri>@sha256:<digest>`.
 
-Input upload places the Skill at `skills/security-review/SKILL.md` and the fixture at `skills/repository/service.py`. Instructor checks and tests stay on the controller. Keep the local source and S3 objects unchanged during a review.
+Uploads `skills/security-review/SKILL.md` and `skills/repository/service.py`; instructor tests stay local. Keep local source and S3 inputs unchanged during a review.
 
-## Step 4: Run the security review
+## Step 4: Review
 
-Attach `CallerPolicyArn` from `local/stack-outputs.json` to the IAM role used by your controller profile. Perform this once as an IAM administrator:
+As an IAM administrator, attach the generated `CallerPolicyArn` to the controller role once, then switch profiles. This policy permits review runs, not infrastructure deployment.
 
 ```bash
 aws iam attach-role-policy \
@@ -162,29 +174,31 @@ cma-security run \
   --output-dir results/review-001 --upload-results
 ```
 
-The controller uses the foundation's `ModelId` unless `--model` is supplied. Changing the model also requires matching IAM permissions. Each `--output-dir` must be new. Omit `--upload-results` to keep reports local.
-
-| Output | How to read it |
+| Option | Behavior |
 |---|---|
-| `report.json` / `report.md` | Candidate source location, hash, preconditions, claimed impact, verification result, and limitations. |
-| `state.json` | Configuration, returned agent/session IDs, and create/send outcomes. Keep it for recovery and cleanup. |
-| `<session-id>.events.jsonl` | Service events used to inspect the actual tool calls and results. Treat them as private source-bearing data. |
-| `upload.json` | Optional report upload outcome; only the JSON and Markdown reports are uploaded under `reports/<run-id>/`. |
+| `--model` | Overrides foundation `ModelId`; requires matching IAM permissions |
+| `--output-dir` | Must be new for each run |
+| `--upload-results` | Uploads reports to `reports/<run-id>/`; omit for local storage only |
 
-`run_status` is `completed`, `partial`, or `failed`. Exit code `0` means the workflow completed; it does not mean the code is secure. Findings can be `supported_by_agent`, `refuted_by_agent`, `inconclusive`, or `verification_failed`. The fixture provides two intended vulnerability classes, but the number and wording of CMA findings are nondeterministic.
+| Output | Purpose |
+|---|---|
+| `report.json` / `report.md` | Findings, source/hash, preconditions, impact, verification and limitations |
+| `state.json` | IDs and create/send outcomes for recovery and cleanup |
+| `<session-id>.events.jsonl` | Tool calls/results; private source-bearing data |
+| `upload.json` | Optional report-upload outcome |
 
-Run deterministic instructor checks separately:
+`run_status`: `completed` / `partial` / `failed`. Finding status: `supported_by_agent` / `refuted_by_agent` / `inconclusive` / `verification_failed`. Exit `0` means workflow completion, not secure code; findings are nondeterministic.
+
+### Local checks
 
 ```bash
 cma-security offline --output-dir results/instructor-001
 python -m pytest
 ```
 
-The offline command runs six local assertions, including safe counterparts. It makes no CMA call and does not simulate discoveries by an agent.
+The offline command runs six fixture assertions, including safe counterparts, without calling CMA.
 
-## Check the private network
-
-Use the deployment profile for these read-only infrastructure checks:
+## Network checks
 
 ```bash
 AWS_PROFILE="<deployment-role-profile>" python scripts/network-check.py \
@@ -193,24 +207,31 @@ AWS_PROFILE="<deployment-role-profile>" python scripts/network-check.py \
   > results/network-control-plane.json
 ```
 
-The output checks routes, endpoint placement, and the S3 read restriction. Its `runtime_probe_argv` describes a second check to execute through the agent's bash tool inside a session. That checks TLS peers against endpoint ENIs, the non-root UID, the read-only FUSE mount, and denied external connectivity. The command above does not automatically run that second check or certify a live runtime.
+| Check | Where to run / what it covers |
+|---|---|
+| Command above | Deployment profile: routes, endpoints and S3 read restriction |
+| Returned `runtime_probe_argv` | Separately through the session's bash tool: TLS peers versus endpoint ENIs, UID, read-only FUSE and denied external connectivity |
 
-S3 uses a gateway endpoint and can resolve public IP addresses. Confirm its route and bucket policy; do not apply the interface-endpoint private-IP check to S3.
+The first check does not execute the runtime probe. For S3's gateway endpoint, check routes and bucket policy; DNS can return public IPs.
 
-## Reuse, recovery, and cleanup
+## Reuse and cleanup
 
-Reuse the deployed stacks and image for another run; choose a new result directory. Preserve a failed run's state and events. Creates and message sends are not automatically replayed. A timeout stops local waiting and can leave remote work running; inspect it before starting a replacement.
+Reuse stacks/images with a new results directory. Keep failed runs' state/events: creates and sends are not retried automatically (`max_retries=0`), and a local timeout may leave remote work running.
 
-First preview cleanup of the exact CMA IDs recorded by a run:
+### Sessions and agents
+
+Preview and execute cleanup for each run before removing infrastructure:
 
 ```bash
 cma-security cleanup --state results/review-001/state.json
 cma-security cleanup --state results/review-001/state.json --execute
 ```
 
-Running sessions are refused unless `--interrupt-running` is also supplied. Ambiguous create outcomes require investigation; cleanup cannot remove an ID it never received. Repeat this per run before deleting the infrastructure.
+Running sessions require `--interrupt-running`. Investigate ambiguous creates separately; cleanup cannot remove an ID it never received.
 
-Use the deployment profile to inventory the infrastructure and explicitly delete it:
+### Infrastructure
+
+Save needed reports first. Review the inventory before `--execute`: deletion includes object versions, reports, images, retained buckets/repository, and recorded caller-policy attachments. The existing controller role remains.
 
 ```bash
 export AWS_PROFILE="<deployment-role-profile>"
@@ -221,9 +242,10 @@ scripts/cleanup.sh --stack "$STACK" --region "$AWS_REGION" \
   --inventory local/cleanup-plan.json --execute --confirm-stack "$STACK"
 ```
 
-This deletes the selected runtime/foundation resources and retained sample buckets/repository, including object versions, reports, and images, and detaches the generated caller policy from the recorded role attachments. It does not delete the existing controller role. Preserve reports first.
+<details>
+<summary>Interrupted cleanup or a revised inventory</summary>
 
-If cleanup is interrupted, inspect the saved inventory and resume its remaining targets. Newly added objects, images or attachments are refused. Generate and review a separate inventory if the approved scope must change.
+Resume from the saved inventory. New objects, images or attachments are refused; review a new inventory when the scope changes.
 
 ```bash
 scripts/cleanup.sh --stack "$STACK" --region "$AWS_REGION" \
@@ -236,8 +258,8 @@ scripts/cleanup.sh --stack "$STACK" --region "$AWS_REGION" \
   --inventory local/cleanup-plan-updated.json --execute --confirm-stack "$STACK"
 ```
 
-## Verification and sources
+</details>
 
-The sample was deployed and exercised end to end in `us-west-2` on December 10, 2026 with `AnthropicBedrock` 2.16.0. The run investigated the bundled SQL injection and path traversal examples, verified both in separate sessions, and uploaded matching JSON and Markdown reports to S3. Runtime diagnostics confirmed private endpoint connections and the read-only S3 mount. See [verification](docs/VERIFICATION.md) for the conditions, evidence checks, and scope.
+## References
 
-Original repository code is under [MIT](LICENSE). Acquired tool-runner and third-party image dependencies retain their own licenses. See [sources and third-party inputs](docs/SOURCES.md).
+[MIT license](LICENSE) · [Sources and slide references](docs/SOURCES.md) · [Third-party image components](container/THIRD_PARTY.md)

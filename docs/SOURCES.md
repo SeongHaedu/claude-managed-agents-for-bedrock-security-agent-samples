@@ -1,35 +1,42 @@
 # Sources and third-party inputs
 
-The application, review instructions, and vulnerable fixture in this repository implement a security-review workflow for Claude Managed Agents for Amazon Bedrock. They do not contain the Claude Security plugin, and they do not implement the Claude Security product.
+This sample's application, instructions and vulnerable fixture implement a Claude Managed Agents for Amazon Bedrock security-review workflow, not the Claude Security product or plugin.
 
 ## Service contracts
 
-The implementation follows these public documents, checked on December 9, 2026:
+Public contracts checked December 9, 2026; SDK interfaces checked December 10.
 
-- [Claude Managed Agents for Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html).
-- [Run your first agent](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-first-agent.html): agent creation, sessions, event streaming, and user messages.
-- [Sessions, events, and results](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-sessions.html): lifecycle and completion conditions.
-- [Add tools and skills](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-tools.html): tool definitions and native S3 Skills.
-- [Security and IAM roles](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-security.html): caller, session, and tool-runner identities.
-- [CloudFormation Runtime resource](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-bedrockagentcore-runtime.html): `PlatformVersion`, VPC configuration, and runtime artifact.
-- [AWS examples](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-examples.html): reference designs for PrivateLink and S3 access. Those examples have their own AWS IP License; this repository does not distribute their source package.
-- [Anthropic Python SDK 2.16.0](https://github.com/anthropics/anthropic-sdk-python/tree/v2.16.0): `AnthropicBedrock` agents, sessions, and event APIs used by the controller. SDK interfaces were checked on December 10, 2026.
+| Source | Use in this sample |
+|---|---|
+| [CMA User Guide](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html) | Service setup and official runner acquisition |
+| [First agent](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-first-agent.html) | Agents, sessions, event streams, user messages; session-role identity/tag |
+| [Sessions, events, results](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-sessions.html) | Lifecycle and completion |
+| [Tools and Skills](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-tools.html) | Tool definitions, read-only S3 Skills in `scripts/upload_inputs.py` |
+| [Security and IAM](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-security.html) | Caller/session/runner identities and `infra/foundation.yaml` policies |
+| [CloudFormation Runtime](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-bedrockagentcore-runtime.html) | `infra/runtime.yaml`: `PlatformVersion`, VPC, runtime artifact |
+| [AWS examples](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock-examples.html) | PrivateLink/S3 reference designs; separately licensed runner |
+| [Anthropic SDK 2.16.0](https://github.com/anthropics/anthropic-sdk-python/tree/v2.16.0) | Controller's `AnthropicBedrock` agent/session/event APIs |
 
-The investigation → separate verification → report workflow is inspired by the [Claude Security README](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/claude-security/README.md). Its [license](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/claude-security/LICENSE) governs that plugin separately. Installing the plugin is not a prerequisite for this sample.
+The investigation → separate verification → report flow draws on the [Claude Security README](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/claude-security/README.md). The plugin has its own [license](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/claude-security/LICENSE); it is neither bundled nor required.
+
+The infrastructure and scripts were authored for this sample's two-stage deployment, prepared inputs and resource inventory. The reference CMA example package is AWS Content under the [AWS Intellectual Property License](https://aws.amazon.com/legal/aws-ip-license-terms/), limited to permitted CMA use—not an Apache/MIT dependency. Its source and license are neither bundled nor relicensed here.
 
 ## Image inputs
 
-Acquire the official tool-runner distribution using the instructions in the [User Guide](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html). Supply its Linux ARM64 binary and included license/notice files to the staging command. Review the distribution's terms before use. The binary is not committed to this repository.
-
-The build also needs a Linux ARM64 Python base image, Mountpoint for Amazon S3, and its FUSE library. Staging preserves third-party license and notice files. Local `build/`, `vendor/`, and `results/` directories are excluded from Git; do not add credentials or downloaded proprietary distributions to commits.
-
-See [Mountpoint installation](https://github.com/awslabs/mountpoint-s3/blob/main/doc/INSTALL.md) for release verification. Use checksums for transferred binaries and digest-pinned base images when preparing an isolated build environment.
+See [External runtime components](../container/THIRD_PARTY.md) for required assets, acquisition, licenses, checksums and offline staging.
 
 ## Documentation references
 
-README organization and English/Japanese navigation follow these user-provided samples:
+The README reuses these Japanese slide images from the author's Zenn article. Original slide notices are retained.
 
-- [AgentCore Runtime V2 samples](https://github.com/SeongHaedu/amazon-bedrock-agentcore-runtime-v2-samples).
-- [AgentCore Gateway LLM Gateway samples](https://github.com/SeongHaedu/amazon-bedrock-agentcore-gateway-llm-gateway-samples).
+| Slide | Figure |
+|---|---|
+| 26: Code-review workflow | [Investigation → verification → reports](images/example-security-scan.png). The sample receives JSON agent responses instead of the diagram's custom-tool submissions |
+| 28: Private code review | [Unwanted Internet egress](images/security-closed-why.png). Read content still reaches the model; reports and logs also need access controls |
 
-Their implementations, authentication flows, and historical service-availability statements are not automatically applicable to this sample.
+README structure and bilingual navigation follow:
+
+- [AgentCore Runtime V2 samples](https://github.com/SeongHaedu/amazon-bedrock-agentcore-runtime-v2-samples)
+- [AgentCore Gateway LLM Gateway samples](https://github.com/SeongHaedu/amazon-bedrock-agentcore-gateway-llm-gateway-samples)
+
+Their implementations, authentication and historical availability claims do not automatically apply here.

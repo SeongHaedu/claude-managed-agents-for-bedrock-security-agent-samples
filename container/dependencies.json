@@ -1,0 +1,12 @@
+{
+  "mountpoint": {
+    "version": "1.25.0",
+    "url": "https://s3.amazonaws.com/mountpoint-s3-release/1.25.0/arm64/mount-s3-1.25.0-arm64.tar.gz",
+    "sha256": "947b4f7f4df7378fb6e295b0851c88d172292d52b0f819fe24d90e590c4440b4"
+  },
+  "libfuse": {
+    "version": "2.9.9-6+b1",
+    "url": "https://deb.debian.org/debian/pool/main/f/fuse/libfuse2_2.9.9-6+b1_arm64.deb",
+    "sha256": "fd2a5bdac871b182452bdd7657e483f1d61e0616f97ee6d4e9339782a4a6803f"
+  }
+}

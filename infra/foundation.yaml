@@ -1,0 +1,370 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CMA security review foundation. Deploy before building and publishing the runtime image.
+Parameters:
+  RuntimeName:
+    Type: String
+    Default: cma_security_review
+    AllowedPattern: "^[a-z][a-z0-9_]{0,47}$"
+  FirstZoneId:
+    Type: String
+    Description: AgentCore Runtime supported Availability Zone ID in this Region.
+  SecondZoneId:
+    Type: String
+    Description: A different AgentCore Runtime supported Availability Zone ID.
+  VpcCidr:
+    Type: String
+    Default: 10.42.0.0/16
+    AllowedValues: [10.42.0.0/16]
+  ModelId:
+    Type: String
+    Default: us.anthropic.claude-sonnet-5-5
+    AllowedPattern: "^(us|eu|apac|global)\\.anthropic\\.[a-zA-Z0-9.:-]+$"
+  FoundationModelId:
+    Type: String
+    Default: anthropic.claude-sonnet-5-5
+    AllowedPattern: "^anthropic\\.[a-zA-Z0-9.:-]+$"
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Ref "AWS::StackName"}]
+  FirstSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZoneId: !Ref FirstZoneId
+      CidrBlock: 10.42.0.0/24
+      MapPublicIpOnLaunch: false
+  SecondSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZoneId: !Ref SecondZoneId
+      CidrBlock: 10.42.1.0/24
+      MapPublicIpOnLaunch: false
+  IsolatedRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+  FirstSubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref FirstSubnet, RouteTableId: !Ref IsolatedRoutes}
+  SecondSubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SecondSubnet, RouteTableId: !Ref IsolatedRoutes}
+  # No IGW, NAT, IPv6, public subnet, or default route is created.
+  RuntimeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: CMA outbound HTTPS with no internet route
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        # S3 gateway endpoint addresses are public; route and endpoint policies
+        # constrain their use. Interface endpoint ingress permits this SG only.
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS from the CMA runtime only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !Ref RuntimeSecurityGroup}
+  BedrockEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref FirstSubnet, !Ref SecondSubnet]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  EcrApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.api"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref FirstSubnet, !Ref SecondSubnet]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  EcrDockerEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.dkr"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref FirstSubnet, !Ref SecondSubnet]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.logs"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref FirstSubnet, !Ref SecondSubnet]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  StsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sts"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref FirstSubnet, !Ref SecondSubnet]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  SourceBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Tags: [{Key: SampleStackId, Value: !Ref "AWS::StackId"}]
+      VersioningConfiguration: {Status: Enabled}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  ResultsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Tags: [{Key: SampleStackId, Value: !Ref "AWS::StackId"}]
+      VersioningConfiguration: {Status: Enabled}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref IsolatedRoutes]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource:
+              - !Sub "${SourceBucket.Arn}/skills/*"
+              # Required to retrieve ECR image layers.
+              - !Sub "arn:${AWS::Partition}:s3:::prod-${AWS::Region}-starport-layer-bucket/*"
+          - Effect: Allow
+            Principal: "*"
+            Action: ["s3:ListBucket", "s3:GetBucketLocation"]
+            Resource: !GetAtt SourceBucket.Arn
+  SourceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SourceBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TLSOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt SourceBucket.Arn, !Sub "${SourceBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+          # Applies to every reader, including administrators. PutObject,
+          # ListBucketVersions and DeleteObjectVersion remain available to
+          # authorized deployment administrators outside this endpoint.
+          - Sid: ReadOnlyThroughThisEndpoint
+            Effect: Deny
+            Principal: "*"
+            Action: ["s3:GetObject", "s3:GetObjectVersion"]
+            Resource: !Sub "${SourceBucket.Arn}/*"
+            Condition:
+              StringNotEquals: {"aws:SourceVpce": !Ref S3Endpoint}
+  ResultsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ResultsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TLSOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt ResultsBucket.Arn, !Sub "${ResultsBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+          - Sid: RuntimeCannotAccessReportsOrStagedArtifacts
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt ResultsBucket.Arn, !Sub "${ResultsBucket.Arn}/*"]
+            Condition:
+              ArnEquals: {"aws:PrincipalArn": !GetAtt RuntimeRole.Arn}
+  ImageRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Tags: [{Key: SampleStackId, Value: !Ref "AWS::StackId"}]
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration: {ScanOnPush: true}
+      EncryptionConfiguration: {EncryptionType: AES256}
+      EmptyOnDelete: false
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock-agentcore.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${RuntimeName}-*"
+      Policies:
+        - PolicyName: RuntimeReadAndConnect
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"]
+                Resource: !GetAtt ImageRepository.Arn
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: bedrock:CreateAnthropicSessionConnection
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*/anthropic-session/*"
+              - Effect: Allow
+                Action: ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:DescribeLogStreams", "logs:PutLogEvents"]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${RuntimeName}-*"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${RuntimeName}-*:log-stream:*"
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${SourceBucket.Arn}/skills/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt SourceBucket.Arn
+                Condition: {StringLike: {"s3:prefix": ["skills", "skills/*"]}}
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt SourceBucket.Arn
+  SessionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Tags: [{Key: ManagedAgentsExecutionRole, Value: enabled}]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*/anthropic-session/*"
+      Policies:
+        - PolicyName: InvokeSelectedModel
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ModelId}"
+                  - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/${FoundationModelId}*"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*"
+  CallerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Attach to an existing operator IAM role for the sample controller; deployment permissions are separate.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CreateAgentsAndSessionsWithApprovedResources
+            Effect: Allow
+            Action: ["bedrock:CreateAnthropicAgent", "bedrock:CreateAnthropicSession"]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*/anthropic-agent/*"
+              - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*/anthropic-session/*"
+              - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ModelId}"
+              - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${RuntimeName}-*"
+              - !Sub "${SourceBucket.Arn}/skills"
+              - !Sub "${SourceBucket.Arn}/skills/*"
+          - Sid: ReadAndArchiveAgents
+            Effect: Allow
+            Action: ["bedrock:GetAnthropicAgent", "bedrock:ArchiveAnthropicAgent", "bedrock:ListAnthropicAgentVersions"]
+            Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*/anthropic-agent/*"
+          - Sid: SessionsAndEvents
+            Effect: Allow
+            Action:
+              - bedrock:GetAnthropicSession
+              - bedrock:DeleteAnthropicSession
+              - bedrock:ArchiveAnthropicSession
+              - bedrock:GetAnthropicSessionEvents
+              - bedrock:SendAnthropicSessionEvents
+              - bedrock:GetAnthropicSessionEventsWithResponseStream
+            Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*/anthropic-session/*"
+          - Sid: ListWithinAccountProjects
+            Effect: Allow
+            Action: ["bedrock:ListAnthropicAgents", "bedrock:ListAnthropicSessions"]
+            Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*"
+          - Sid: PassOnlyTheSessionRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt SessionRole.Arn
+            Condition:
+              StringEquals: {"iam:PassedToService": bedrock.amazonaws.com}
+          - Sid: StoreControllerReports
+            Effect: Allow
+            Action: ["s3:PutObject", "s3:GetObject"]
+            Resource: !Sub "${ResultsBucket.Arn}/reports/*"
+          - Sid: ReadDeploymentConfiguration
+            Effect: Allow
+            Action: cloudformation:DescribeStacks
+            Resource:
+              - !Ref "AWS::StackId"
+              - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}-runtime/*"
+          - Sid: NoToolRunnerConnection
+            Effect: Deny
+            Action: bedrock:CreateAnthropicSessionConnection
+            Resource: "*"
+Outputs:
+  RuntimeName: {Value: !Ref RuntimeName}
+  ModelId: {Value: !Ref ModelId}
+  Region: {Value: !Ref "AWS::Region"}
+  SessionRoleArn: {Value: !GetAtt SessionRole.Arn}
+  SessionRoleName: {Value: !Ref SessionRole}
+  CallerPolicyArn: {Value: !Ref CallerPolicy}
+  RuntimeRoleArn: {Value: !GetAtt RuntimeRole.Arn}
+  SourceBucketName: {Value: !Ref SourceBucket}
+  ResultsBucketName: {Value: !Ref ResultsBucket}
+  RepositoryUri: {Value: !GetAtt ImageRepository.RepositoryUri}
+  RepositoryName: {Value: !Ref ImageRepository}
+  VpcId: {Value: !Ref Vpc}
+  FirstSubnet: {Value: !Ref FirstSubnet}
+  SecondSubnet: {Value: !Ref SecondSubnet}
+  RouteTableId: {Value: !Ref IsolatedRoutes}
+  RuntimeSecurityGroup: {Value: !Ref RuntimeSecurityGroup}
+  S3EndpointId: {Value: !Ref S3Endpoint}
+  InterfaceEndpointIds:
+    Value: !Join [",", [!Ref BedrockEndpoint, !Ref EcrApiEndpoint, !Ref EcrDockerEndpoint, !Ref LogsEndpoint, !Ref StsEndpoint]]

@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cma-security-sample:report:1",
+  "$ref": "#/$defs/report",
+  "$defs": {
+    "text": {"type": "string", "minLength": 1, "maxLength": 12000},
+    "limitations": {"type": "array", "maxItems": 30, "items": {"$ref": "#/$defs/text"}},
+    "finding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "title", "severity", "path", "start_line", "end_line", "source_sha256", "code", "description", "preconditions", "impact"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^F[1-9][0-9]{0,2}$"},
+        "title": {"$ref": "#/$defs/text"},
+        "severity": {"enum": ["low", "medium", "high", "critical"]},
+        "path": {"type": "string", "pattern": "^[A-Za-z0-9_/-]+\\.py$", "maxLength": 240},
+        "start_line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer", "minimum": 1},
+        "source_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "code": {"$ref": "#/$defs/text"},
+        "description": {"$ref": "#/$defs/text"},
+        "preconditions": {"$ref": "#/$defs/text"},
+        "impact": {"$ref": "#/$defs/text"}
+      }
+    },
+    "investigation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "observed_manifest", "findings", "limitations"],
+      "properties": {
+        "status": {"enum": ["completed", "source_mismatch", "unreadable", "aborted"]},
+        "observed_manifest": {"$ref": "#/$defs/manifest"},
+        "findings": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/finding"}},
+        "limitations": {"$ref": "#/$defs/limitations"}
+      }
+    },
+    "reproduction": {
+      "type": "object", "additionalProperties": false,
+      "required": ["executed", "code", "stdout", "exit_code", "negative_control"],
+      "properties": {
+        "executed": {"type": "boolean"},
+        "code": {"type": "string", "maxLength": 20000, "description": "Complete Python script from a single quoted python3 heredoc bash call; never a substring."},
+        "stdout": {"type": "string", "maxLength": 12000, "description": "Complete observed textual tool output. Only one final LF or CRLF may differ; do not truncate, trim whitespace, or select a substring."},
+        "exit_code": {"type": ["integer", "null"]},
+        "negative_control": {"$ref": "#/$defs/text"}
+      }
+    },
+    "verification": {
+      "type": "object", "additionalProperties": false,
+      "required": ["finding_id", "verdict", "reason", "reproduction", "evidence_event_ids", "limitations"],
+      "properties": {
+        "finding_id": {"type": "string", "pattern": "^F[1-9][0-9]{0,2}$"},
+        "verdict": {"enum": ["supported", "refuted", "inconclusive"]},
+        "reason": {"$ref": "#/$defs/text"},
+        "reproduction": {"$ref": "#/$defs/reproduction"},
+        "evidence_event_ids": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+        "limitations": {"$ref": "#/$defs/limitations"}
+      }
+    },
+    "manifest": {
+      "type": "array", "maxItems": 100, "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["path", "sha256", "lines"],
+        "properties": {
+          "path": {"type": "string"},
+          "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "lines": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "record": {
+      "type": "object", "additionalProperties": false,
+      "required": ["candidate", "verification_session_id", "verification", "review_status", "error"],
+      "properties": {
+        "candidate": {"$ref": "#/$defs/finding"},
+        "verification_session_id": {"type": ["string", "null"]},
+        "verification": {"oneOf": [{"$ref": "#/$defs/verification"}, {"type": "null"}]},
+        "review_status": {"enum": ["supported_by_agent", "refuted_by_agent", "inconclusive", "verification_failed"]},
+        "error": {"type": ["string", "null"]}
+      }
+    },
+    "report": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "run_id", "generated_at", "mode", "run_status", "source_manifest", "investigation_session_id", "investigation_status", "observed_source_manifest", "findings", "instructor_checks", "limitations", "errors"],
+      "properties": {
+        "schema_version": {"const": "1.0"},
+        "run_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+        "generated_at": {"type": "string", "format": "date-time"},
+        "mode": {"enum": ["cma", "offline_instructor"]},
+        "run_status": {"enum": ["completed", "partial", "failed"]},
+        "source_manifest": {"$ref": "#/$defs/manifest"},
+        "investigation_session_id": {"type": ["string", "null"]},
+        "investigation_status": {"enum": ["not_started", "completed", "source_mismatch", "unreadable", "aborted"]},
+        "observed_source_manifest": {"$ref": "#/$defs/manifest"},
+        "findings": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/record"}},
+        "instructor_checks": {
+          "type": "array", "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "passed"],
+            "properties": {"name": {"$ref": "#/$defs/text"}, "passed": {"type": "boolean"}}
+          }
+        },
+        "limitations": {"$ref": "#/$defs/limitations"},
+        "errors": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  }
+}

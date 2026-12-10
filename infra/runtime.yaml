@@ -1,0 +1,52 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CMA AgentCore Runtime V2. Deploy after an ARM64 image digest exists in the foundation repository.
+Parameters:
+  RuntimeName:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9_]{0,47}$"
+  ImageUri:
+    Type: String
+    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com(\\.cn)?/.+@sha256:[a-f0-9]{64}$"
+  RuntimeRoleArn: {Type: String}
+  SessionRoleName: {Type: String}
+  FirstSubnet: {Type: "AWS::EC2::Subnet::Id"}
+  SecondSubnet: {Type: "AWS::EC2::Subnet::Id"}
+  RuntimeSecurityGroup: {Type: "AWS::EC2::SecurityGroup::Id"}
+Resources:
+  Runtime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Ref RuntimeName
+      Description: Security review tools with read-only S3 skills in an isolated VPC
+      AgentRuntimeArtifact:
+        ContainerConfiguration: {ContainerUri: !Ref ImageUri}
+      RoleArn: !Ref RuntimeRoleArn
+      NetworkConfiguration:
+        NetworkMode: VPC
+        NetworkModeConfig:
+          Subnets: [!Ref FirstSubnet, !Ref SecondSubnet]
+          SecurityGroups: [!Ref RuntimeSecurityGroup]
+      ProtocolConfiguration: HTTP
+      PlatformVersion: V2
+      LifecycleConfiguration: {IdleRuntimeSessionTimeout: 60, MaxLifetime: 1800}
+  InvokeTheRuntime:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref SessionRoleName
+      PolicyName: !Sub "${RuntimeName}-invoke"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: ["bedrock-agentcore:InvokeAgentRuntime", "bedrock-agentcore:StopRuntimeSession"]
+            Resource:
+              - !GetAtt Runtime.AgentRuntimeArn
+              - !Sub "${Runtime.AgentRuntimeArn}/runtime-endpoint/*"
+          - Effect: Allow
+            Action: bedrock-agentcore:GetAgentRuntime
+            Resource: !GetAtt Runtime.AgentRuntimeArn
+Outputs:
+  RuntimeArn: {Value: !GetAtt Runtime.AgentRuntimeArn}
+  RuntimeName: {Value: !Ref RuntimeName}
+  ImageUri: {Value: !Ref ImageUri}
+  Region: {Value: !Ref "AWS::Region"}

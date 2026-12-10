@@ -44,6 +44,33 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(checks), 6)
         self.assertTrue(all(item["passed"] for item in checks), checks)
 
+    def test_comparison_code_is_outside_review_scope_and_verifier_only(self):
+        self.assertEqual([item["path"] for item in self.snapshot.manifest], ["service.py"])
+        source = resource_path("fixtures/repository/service.py").read_text()
+        self.assertNotIn("lookup_user_bound", source)
+        self.assertNotIn("read_attachment_confined", source)
+        investigation_data = json.loads(prompt_for("investigator", self.snapshot).split("\n", 1)[1])
+        verification_data = json.loads(prompt_for("verifier", self.snapshot).split("\n", 1)[1])
+        self.assertNotIn("comparison", investigation_data)
+        comparison = verification_data["comparison"]
+        self.assertEqual(comparison["root"], "/mnt/skills/reference")
+        self.assertEqual(comparison["manifest"], SourceSnapshot(resource_path("fixtures/reference")).manifest)
+
+    def test_unrelated_source_does_not_receive_fixture_comparison(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            Path(temporary, "service.py").write_text("def unrelated(): return 1\n")
+            snapshot = SourceSnapshot(Path(temporary))
+            data = json.loads(prompt_for("verifier", snapshot).split("\n", 1)[1])
+            self.assertNotIn("comparison", data)
+
+    def test_copied_fixture_does_not_receive_unstaged_comparison(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            Path(temporary, "service.py").write_bytes(resource_path("fixtures/repository/service.py").read_bytes())
+            snapshot = SourceSnapshot(Path(temporary))
+            self.assertEqual(snapshot.manifest, self.snapshot.manifest)
+            data = json.loads(prompt_for("verifier", snapshot).split("\n", 1)[1])
+            self.assertNotIn("comparison", data)
+
     def test_offline_command_no_aws_and_no_findings(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "offline"

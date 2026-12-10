@@ -99,6 +99,15 @@ def prompt_for(role, snapshot, *, max_findings=4, candidate=None):
         "source_manifest": snapshot.manifest, "max_findings": max_findings,
         "candidate": candidate, "response_schema": schema_for(schema_name),
     }
+    fixture_root = resource_path("fixtures/repository").resolve()
+    if (
+        role == "verifier" and snapshot.root == fixture_root
+        and snapshot.manifest == SourceSnapshot(fixture_root).manifest
+    ):
+        payload["comparison"] = {
+            "root": "/mnt/skills/reference",
+            "manifest": SourceSnapshot(resource_path("fixtures/reference")).manifest,
+        }
     return (
         "Read /mnt/skills/security-review/SKILL.md first. Inspect the authorized source. "
         "Compute actual SHA-256 values and compare to this manifest. An investigation must return "

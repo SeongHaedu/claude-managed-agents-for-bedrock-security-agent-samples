@@ -35,13 +35,21 @@ def main():
     _, values = selected_foundation(args)
     if not list(args.skills.glob("*/SKILL.md")):
         raise ValueError("--skills must contain at least one <skill-name>/SKILL.md.")
-    if (args.skills / "repository").exists():
-        raise ValueError("The skill name 'repository' is reserved for the read-only source fixture.")
+    for name in ("repository", "reference"):
+        if (args.skills / name).exists():
+            raise ValueError(f"The skill name '{name}' is reserved for the read-only fixtures.")
     uploads = [(path, f"skills/{relative}") for path, relative in files_below(args.skills)]
     source = [(path, f"skills/repository/{relative}") for path, relative in files_below(args.repository)]
     if not source:
         raise ValueError("The repository fixture is empty.")
     uploads.extend(source)
+    # Comparison code is separate from the reviewed snapshot and is supplied
+    # only for the shipped exercise, never for a user-selected repository.
+    if args.repository.resolve() == (ROOT / "fixtures" / "repository").resolve():
+        uploads.extend(
+            (path, f"skills/reference/{relative}")
+            for path, relative in files_below(ROOT / "fixtures" / "reference")
+        )
     # No sync --delete: never remove keys from another run.
     manifest = []
     for path, key in uploads:

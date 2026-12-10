@@ -4,12 +4,14 @@ English | [Japanese](README_JA.md)
 
 Review a small Python application through investigation and separate verification sessions, then save JSON and Markdown reports. Built with `AnthropicBedrock` 2.16.0, AgentCore Runtime V2, and read-only S3 Skills.
 
+Blog post (Japanese): https://zenn.dev/aws_japan/articles/claude-managed-agents-for-bedrock
+
 > [!NOTE]
-> Personal sample, not an AWS-supported distribution. Original prompts and Skills; no Claude Security plugin required.
+> This repository is not provided by AWS. It is a sample based on verification in one personal environment. My opinions are my own.
 
 ## Review workflow
 
-![Investigation, per-candidate verification, and controller-managed validation and report storage (Japanese slide)](docs/images/example-security-scan.png)
+![Investigation, per-candidate verification, and controller-managed validation and report storage](docs/images/example-security-scan-en.png)
 
 The slide illustrates the design. This sample reads JSON from agent responses instead of the custom-tool submission shown in the slide.
 
@@ -19,35 +21,15 @@ The slide illustrates the design. This sample reads JSON from agent responses in
 | AgentCore Runtime V2 | Separate tool environments for investigation and verification; shared IAM role and source access |
 | Local controller | Parallelism, deadlines, message/event correlation, schema/source/evidence validation, saved resource IDs and reports |
 
-Fixtures cover SQL injection and path traversal with safe counterparts, synthetic data, in-memory SQLite, and temporary files. No web server starts. Findings require human review.
+The investigator reviews vulnerable [`service.py`](fixtures/repository/service.py). The verifier also uses [`service_safe.py`](fixtures/reference/service_safe.py) as a separate control. Tests use synthetic data, in-memory SQLite, and temporary files; no web server starts. Findings require human review.
 
 ## Private tool environment
 
-![Private architecture with AgentCore Runtime VPC connectivity, AWS service endpoints, and an optional MCP path (Japanese slide)](docs/images/aws-building-blocks.png)
+![Private architecture with AgentCore Runtime VPC connectivity, AWS service endpoints, and an optional MCP path](docs/images/aws-building-blocks-en.png)
 
 The slide includes extensions: this sample does not deploy the MCP path (AgentCore Gateway / Policy / VPC Lattice), RDS, Secrets Manager, or X-Ray.
 
 Isolated subnets have no NAT/IGW route. Tools access AWS services through endpoints; S3 mounts `skills/*` read-only at `/mnt/skills`. Read file content still reaches the model; protect reports and logs too.
-
-<details>
-<summary>Sample network diagram</summary>
-
-```mermaid
-flowchart LR
-    CLI["Local controller<br/>caller IAM role"] -->|"SigV4: create sessions / events"| CMA["Amazon Bedrock<br/>managed Claude loop and history"]
-    CMA -->|"session role: start tool environment"| RT
-    subgraph VPC["Your VPC: isolated subnets, no NAT / IGW route"]
-        RT["AgentCore Runtime V2<br/>tool runner + Python<br/>tools use UID 65534"] -->|"outbound TLS connection"| BE["Bedrock interface endpoint"]
-        RT -->|"read-only /mnt/skills"| S3EP["S3 gateway endpoint"]
-        AUX["ECR API / ECR DKR / Logs / STS<br/>interface endpoints"]
-    end
-    BE --> CMA
-    S3EP --> SOURCE["S3 source bucket<br/>Skill + source code"]
-    CLI -->|"upload inputs as deployment operator"| SOURCE
-    CLI -->|"validated reports"| RESULT["S3 results bucket"]
-```
-
-</details>
 
 <details>
 <summary>Repository structure</summary>
@@ -58,7 +40,8 @@ flowchart LR
 ├── container/             S3-fetch Dockerfile and pinned Mountpoint/FUSE inputs
 ├── scripts/               Prepare, build, deploy, upload, inspect network, clean up
 ├── agents/                Original investigator/verifier prompts and security-review Skill
-├── fixtures/repository/   Intentionally vulnerable service.py and safe counterparts
+├── fixtures/repository/   Intentionally vulnerable service.py: review target
+├── fixtures/reference/    Safe counterparts: verifier comparison
 ├── schemas/               Finding, verification, and report JSON schemas
 ├── src/cma_security/      AnthropicBedrock SDK adapter, session orchestration, validation, and CLI
 ├── tests/                 Local regression tests; never uploaded to the agent
@@ -161,7 +144,9 @@ scripts/upload-inputs.sh \
 
 Deploys the ECR image by digest to `"$STACK-runtime"` with `PlatformVersion: V2`. For an existing image, use `--image-uri <repository-uri>@sha256:<digest>`.
 
-Uploads `skills/security-review/SKILL.md` and `skills/repository/service.py`; instructor tests stay local. Keep local source and S3 inputs unchanged during a review.
+Uploads the Skill, `skills/repository/service.py`, and `skills/reference/service_safe.py`. A custom `--repository` omits the shipped comparison. Instructor tests stay local. Keep local source and S3 inputs unchanged during a review.
+
+Role prompts separate review and comparison; both sessions share the same read-only mount and IAM role.
 
 ## Step 4: Review
 
@@ -265,7 +250,3 @@ scripts/cleanup.sh --stack "$STACK" --region "$AWS_REGION" \
 ```
 
 </details>
-
-## References
-
-[MIT license](LICENSE) · [Sources and slide references](docs/SOURCES.md) · [Third-party image components](container/THIRD_PARTY.md)

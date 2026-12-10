@@ -4,8 +4,10 @@
 
 小さな Python アプリケーションを調査し、候補ごとの検証セッションを経て JSON・Markdown のレポートを保存します。`AnthropicBedrock` 2.16.0、AgentCore Runtime V2、読み取り専用の S3 スキルを使います。
 
+解説記事 (日本語): https://zenn.dev/aws_japan/articles/claude-managed-agents-for-bedrock
+
 > [!NOTE]
-> 個人で作成したサンプルで、AWS のサポート対象ではありません。自作の指示・スキルを使い、Claude Security プラグインの導入は不要です。
+> 本リポジトリは AWS 公式が提供するものではなく、あくまで個人の環境での検証結果に基づいたサンプルです。発言は組織を代表しません。
 
 ## コードレビューの流れ
 
@@ -19,7 +21,7 @@
 | AgentCore Runtime V2 | 調査・検証ごとのツール実行環境。IAM ロールと入力へのアクセスは共通 |
 | ローカルのコントローラー | 並列数・期限・メッセージとイベントの対応、スキーマ・ソース・実行記録の照合、ID とレポートの保存 |
 
-教材は SQL インジェクションとパストラバーサル、安全側の比較実装です。合成データ、メモリ内の SQLite、一時ファイルを使い、Web サーバーは起動しません。指摘の最終判断は人が行います。
+調査役は脆弱性を含む [`service.py`](fixtures/repository/service.py) をレビューし、検証役は別ファイルの [`service_safe.py`](fixtures/reference/service_safe.py) も比較に使います。合成データ、メモリ内の SQLite、一時ファイルを使い、Web サーバーは起動しません。指摘の最終判断は人が行います。
 
 ## ツール実行環境の閉域化
 
@@ -30,26 +32,6 @@
 サブネットには NAT / IGW への経路を設けず、AWS サービスへエンドポイント経由で接続します。S3 の `skills/*` を `/mnt/skills` へ読み取り専用でマウントします。読み取った内容はモデルへ渡るため、レポートやログも管理対象です。
 
 <details>
-<summary>サンプルのネットワーク図</summary>
-
-```mermaid
-flowchart LR
-    CLI["ローカルのコントローラー<br/>呼び出し元 IAM ロール"] -->|"SigV4: セッション / イベント操作"| CMA["Amazon Bedrock<br/>Claude のループと会話履歴"]
-    CMA -->|"セッションロール: 実行環境を起動"| RT
-    subgraph VPC["利用者の VPC: 隔離サブネット、NAT / IGW への経路なし"]
-        RT["AgentCore Runtime V2<br/>tool runner + Python<br/>ツールは UID 65534"] -->|"外向き TLS 接続"| BE["Bedrock<br/>インターフェイスエンドポイント"]
-        RT -->|"読み取り専用 /mnt/skills"| S3EP["S3 ゲートウェイエンドポイント"]
-        AUX["ECR API / ECR DKR / Logs / STS<br/>インターフェイスエンドポイント"]
-    end
-    BE --> CMA
-    S3EP --> SOURCE["S3 ソースバケット<br/>スキル + 対象コード"]
-    CLI -->|"構築担当者が入力を配置"| SOURCE
-    CLI -->|"検査済みのレポート"| RESULT["S3 結果バケット"]
-```
-
-</details>
-
-<details>
 <summary>ディレクトリ構成</summary>
 
 ```text
@@ -58,7 +40,8 @@ flowchart LR
 ├── container/             S3 取得段階を持つ Dockerfile、Mountpoint / FUSE の固定入力
 ├── scripts/               準備、ビルド、デプロイ、入力配置、通信確認、後片付け
 ├── agents/                自作の調査・検証プロンプトと security-review スキル
-├── fixtures/repository/   脆弱性と安全側の比較実装を含む service.py
+├── fixtures/repository/   脆弱性を含む service.py。調査対象
+├── fixtures/reference/    対策済みコード。検証役の比較用
 ├── schemas/               候補、検証、最終レポートの JSON Schema
 ├── src/cma_security/      AnthropicBedrock SDK、セッション制御、検査、CLI
 ├── tests/                 ローカル回帰テスト。エージェントには配置しない
@@ -161,7 +144,9 @@ scripts/upload-inputs.sh \
 
 ECR のイメージを digest で指定し、`PlatformVersion: V2` の `"$STACK-runtime"` を作ります。登録済みのイメージには `--image-uri <repository-uri>@sha256:<digest>` を使えます。
 
-`skills/security-review/SKILL.md` と `skills/repository/service.py` を配置します。講師用テストはローカルに残します。レビュー中はローカルのソースと S3 の入力を変更しないでください。
+スキル、`skills/repository/service.py`、`skills/reference/service_safe.py` を配置します。`--repository` に別のディレクトリを指定した場合、教材の比較用コードは配置しません。講師用テストはローカルに残します。レビュー中はローカルのソースと S3 の入力を変更しないでください。
+
+調査と比較の対象は各役割への指示で分けます。読み取り専用マウントと IAM ロールは両セッションで共通です。
 
 ## Step 4: レビューの実行
 
@@ -265,7 +250,3 @@ scripts/cleanup.sh --stack "$STACK" --region "$AWS_REGION" \
 ```
 
 </details>
-
-## 参照先
-
-[MIT License](LICENSE) · [出典・スライド](docs/SOURCES.md) · [外部コンポーネント](container/THIRD_PARTY.md)

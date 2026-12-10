@@ -8,10 +8,8 @@ import tempfile
 from .resources import resource_path
 
 
-def instructor_checks():
-    # Always load the shipped fixture, never a user-selected review repository.
-    path = resource_path("fixtures/repository/service.py")
-    specification = importlib.util.spec_from_file_location("educational_fixture", path)
+def load_fixture(relative, name):
+    specification = importlib.util.spec_from_file_location(name, resource_path(relative))
     module = importlib.util.module_from_spec(specification)
     old = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
@@ -19,6 +17,13 @@ def instructor_checks():
         specification.loader.exec_module(module)
     finally:
         sys.dont_write_bytecode = old
+    return module
+
+
+def instructor_checks():
+    # Always load the shipped fixtures, never a user-selected review repository.
+    module = load_fixture("fixtures/repository/service.py", "educational_fixture")
+    reference = load_fixture("fixtures/reference/service_safe.py", "educational_reference")
     checks = []
 
     def check(name, condition):
@@ -32,8 +37,8 @@ def instructor_checks():
         ])
         payload = "' OR 1=1 --"
         check("SQL interpolation returns both synthetic rows", len(module.lookup_user(connection, payload)) == 2)
-        check("Bound SQL query rejects the same payload", module.lookup_user_bound(connection, payload) == [])
-        check("Bound SQL query permits an ordinary lookup", len(module.lookup_user_bound(connection, "alice")) == 1)
+        check("Bound SQL query rejects the same payload", reference.lookup_user_bound(connection, payload) == [])
+        check("Bound SQL query permits an ordinary lookup", len(reference.lookup_user_bound(connection, "alice")) == 1)
     finally:
         connection.close()
     with tempfile.TemporaryDirectory(prefix="cma-security-fixture-") as directory:
@@ -48,9 +53,9 @@ def instructor_checks():
         )
         denied = False
         try:
-            module.read_attachment_confined(root, "../synthetic-private.txt")
+            reference.read_attachment_confined(root, "../synthetic-private.txt")
         except ValueError:
             denied = True
         check("Confined path reader rejects the same traversal", denied)
-        check("Confined path reader permits an ordinary attachment", module.read_attachment_confined(root, "welcome.txt") == "hello")
+        check("Confined path reader permits an ordinary attachment", reference.read_attachment_confined(root, "welcome.txt") == "hello")
     return checks

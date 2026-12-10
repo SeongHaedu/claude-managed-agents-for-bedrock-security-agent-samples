@@ -23,9 +23,11 @@
 
 ## ツール実行環境の閉域化
 
-![プロンプトインジェクション・コード実行のリスクと、不要なインターネット接続の制限](docs/images/security-closed-why.png)
+![AgentCore Runtime の VPC 接続、AWS サービスのエンドポイントと、拡張先の MCP 経路を含む閉域構成](docs/images/aws-building-blocks.png)
 
-サブネットには NAT / IGW への経路を設けず、AWS サービスへエンドポイント経由で接続します。S3 の `skills/*` を `/mnt/skills` へ読み取り専用でマウントします。読み取った内容はモデルへ渡るため、レポートやログも管理対象です。AgentCore Gateway は配置しません。
+図は拡張先を含む構成例です。MCP 経路 (AgentCore Gateway・AgentCore Policy・VPC Lattice)、RDS、Secrets Manager、X-Ray は本サンプルの構築対象外です。
+
+サブネットには NAT / IGW への経路を設けず、AWS サービスへエンドポイント経由で接続します。S3 の `skills/*` を `/mnt/skills` へ読み取り専用でマウントします。読み取った内容はモデルへ渡るため、レポートやログも管理対象です。
 
 <details>
 <summary>サンプルのネットワーク図</summary>
@@ -53,7 +55,7 @@ flowchart LR
 ```text
 .
 ├── infra/                 事前準備と Runtime の CloudFormation テンプレート
-├── container/             COPY のみの Dockerfile、Mountpoint / FUSE の固定入力
+├── container/             S3 取得段階を持つ Dockerfile、Mountpoint / FUSE の固定入力
 ├── scripts/               準備、ビルド、デプロイ、入力配置、通信確認、後片付け
 ├── agents/                自作の調査・検証プロンプトと security-review スキル
 ├── fixtures/repository/   脆弱性と安全側の比較実装を含む service.py
@@ -73,7 +75,7 @@ flowchart LR
 | ローカル環境 | Python 3.11 以降、AWS CLI v2、Docker Buildx、`ar` |
 | 認証情報 | IAM ロールのプロファイル。CMA は IAM ユーザー・root を受け付けず、Anthropic API キーも不要 |
 | AWS の利用条件 | AgentCore Runtime V2 対応のリージョン・AZ と、Claude 推論プロファイルへのアクセス |
-| 構築担当者の権限 | CloudFormation、VPC・エンドポイント、IAM・PassRole、S3、ECR、AgentCore Runtime |
+| 構築担当者の権限 | CloudFormation、VPC・エンドポイント、IAM・PassRole、S3、ECR、AgentCore Runtime、ビルド資材用ロールへの `sts:AssumeRole` |
 | イメージ資材 | 利用条件に従って取得した公式 Linux ARM64 tool runner |
 
 プレビューの提供範囲・制約・料金は [User Guide](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html) を参照してください。
@@ -105,7 +107,7 @@ scripts/deploy.sh foundation \
   --output local/stack-outputs.json
 ```
 
-CloudFormation で VPC・サブネット・エンドポイント、入力・結果バケット、タグを上書きできない ECR リポジトリ、セッション・tool runner ロール、付与用の呼び出し元ポリシーを作ります。AgentCore Runtime の作成は Step 3 です。
+CloudFormation で VPC・サブネット・エンドポイント、入力・結果バケット、タグを上書きできない ECR リポジトリ、セッション・tool runner ロール、付与用の呼び出し元ポリシーを作ります。ビルド資材専用バケットと読み取り専用ロールを `BuildAssetsBucketName`・`BuildAssetsRoleArn` として出力します。AgentCore Runtime の作成は Step 3 です。
 
 tool runner ロールは `skills/*` の読み取りと CMA への接続に使い、レポートの書き込みや IAM・ネットワークの変更は許可しません。指定の S3 エンドポイント外からの読み取りは管理者も拒否されます。権限を持つ構築担当者のアップロードと後片付けは可能です。
 
@@ -117,6 +119,7 @@ tool runner ロールは `skills/*` の読み取りと CMA への接続に使い
 python scripts/prepare-mountpoint.py --output local/mountpoint
 
 scripts/stage-assets.sh \
+  --stack "$STACK" --region "$AWS_REGION" \
   --runner-dir local/tool-runner \
   --runner-sha256 "$(shasum -a 256 local/tool-runner/bin/cma-tool-runner-linux-arm64 | cut -d ' ' -f 1)" \
   --mount-s3 local/mountpoint/mount-s3 \
@@ -124,7 +127,8 @@ scripts/stage-assets.sh \
   --libfuse local/mountpoint/libfuse.so.2 \
   --libfuse-sha256 "$(shasum -a 256 local/mountpoint/libfuse.so.2 | cut -d ' ' -f 1)" \
   --mount-licenses local/mountpoint/licenses \
-  --base-image public.ecr.aws/docker/library/python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df \
+  --base-image python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df \
+  --fetch-image amazon/aws-cli:2.36.40@sha256:b6aeb95d19d7f5a8cae4eb814cb16739b6b2a4f2f46f427ada6a8c9a20d9881d \
   --output local/image-assets
 
 scripts/build-image.sh --assets local/image-assets --tag cma-security-review:local
@@ -132,12 +136,14 @@ scripts/build-image.sh --assets local/image-assets --tag cma-security-review:loc
 
 | 段階 | 要点 |
 |---|---|
-| 資材の準備 | 依存アーカイブの固定チェックサム検証、バイナリのハッシュ記録、ARM64 ELF 検査、ベースイメージ・ライセンスの保存 |
-| 閉域ビルド | `local/image-assets` 全体を転送し `build-image.sh` を実行。COPY のみの Dockerfile と `--network=none` のスモークテスト |
-| ビルダーの選択 | 現在の Docker コンテキストの `docker` ドライバー。必要に応じて `--builder NAME` |
+| オンライン準備 | ハッシュ・ARM64 ELF を検査し、許可したバイナリ・通知文書・`network-check.py` だけを tar にして専用 S3 バケットへ配置。両ベースイメージをプライベート ECR へミラーし digest で固定 |
+| ビルド | S3 取得・SHA-256 照合 → `--network=none` で Python による展開 → 最終イメージへ COPY。ビルドコンテキストは Dockerfile だけ |
+| 接続要件 | ホストは CloudFormation・ECR・STS、ビルダーは許可された ECR・S3 エンドポイントへ接続。同じ版のサンプルと `local/image-assets` 全体を保持し、必要に応じて `--builder NAME` を指定 |
 | 実行 | root の親プロセスが FUSE をマウントし、モデルのツールは UID/GID `65534:65534` と tool runner ロールで動作 |
 
-手元で計算した tool runner のハッシュは、配布物の署名検証ではありません。ライセンス付き資材は非公開で管理します。オフライン準備とプライベート ECR へのミラーは [資材・ライセンス](container/THIRD_PARTY.md) を参照してください。
+ホストがレジストリ認証と `sts:AssumeRole` を行います。S3 取得段階へ渡す BuildKit secret は、`build-inputs/*` の `s3:GetObject` だけを許可した `BuildAssetsRoleArn` の短期認証情報です。構築担当者の認証情報はホストに残します。
+
+手元で計算した tool runner のハッシュは、配布物の署名検証ではありません。ライセンス付き資材は非公開で管理します。S3・ECR を使うビルド手順は [資材・ライセンス](container/THIRD_PARTY.md) を参照してください。
 
 ## Step 3: AgentCore Runtime の作成と入力配置
 

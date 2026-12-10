@@ -15,6 +15,7 @@ from deploy import check_stack_ownership, owned_foundation
 STORAGE_TYPES = {
     "SourceBucket": "AWS::S3::Bucket",
     "ResultsBucket": "AWS::S3::Bucket",
+    "BuildAssetsBucket": "AWS::S3::Bucket",
     "ImageRepository": "AWS::ECR::Repository",
     "CallerPolicy": "AWS::IAM::ManagedPolicy",
 }
@@ -180,6 +181,7 @@ def inventory(args, saved=None):
     # primary source; an output is only checked if both values exist.
     values = outputs(foundation) if foundation else {}
     for logical, output in [("SourceBucket", "SourceBucketName"), ("ResultsBucket", "ResultsBucketName"),
+                            ("BuildAssetsBucket", "BuildAssetsBucketName"),
                             ("ImageRepository", "RepositoryName"), ("CallerPolicy", "CallerPolicyArn")]:
         if logical in names and output in values and names[logical] != values[output]:
             raise ValueError(f"Stack output is inconsistent with its recorded resource: {logical}")
@@ -202,7 +204,7 @@ def inventory(args, saved=None):
         if any(runtime_parameters.get(key) != value for key, value in bindings.items()):
             raise ValueError("The runtime stack belongs to another foundation.")
     buckets = []
-    for logical in ["SourceBucket", "ResultsBucket"]:
+    for logical in ["SourceBucket", "ResultsBucket", "BuildAssetsBucket"]:
         if logical in names:
             bucket = read_bucket(args.region, names[logical], foundation_id)
             if bucket is not None:

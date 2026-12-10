@@ -23,9 +23,11 @@ Fixtures cover SQL injection and path traversal with safe counterparts, syntheti
 
 ## Private tool environment
 
-![Prompt injection and code execution risks, with unwanted Internet egress removed (Japanese slide)](docs/images/security-closed-why.png)
+![Private architecture with AgentCore Runtime VPC connectivity, AWS service endpoints, and an optional MCP path (Japanese slide)](docs/images/aws-building-blocks.png)
 
-Isolated subnets have no NAT/IGW route. Tools access AWS services through endpoints; S3 mounts `skills/*` read-only at `/mnt/skills`. Read file content still reaches the model; protect reports and logs too. AgentCore Gateway is not deployed.
+The slide includes extensions: this sample does not deploy the MCP path (AgentCore Gateway / Policy / VPC Lattice), RDS, Secrets Manager, or X-Ray.
+
+Isolated subnets have no NAT/IGW route. Tools access AWS services through endpoints; S3 mounts `skills/*` read-only at `/mnt/skills`. Read file content still reaches the model; protect reports and logs too.
 
 <details>
 <summary>Sample network diagram</summary>
@@ -53,7 +55,7 @@ flowchart LR
 ```text
 .
 ├── infra/                 Foundation and Runtime CloudFormation templates
-├── container/             Copy-only Dockerfile and pinned Mountpoint/FUSE inputs
+├── container/             S3-fetch Dockerfile and pinned Mountpoint/FUSE inputs
 ├── scripts/               Prepare, build, deploy, upload, inspect network, clean up
 ├── agents/                Original investigator/verifier prompts and security-review Skill
 ├── fixtures/repository/   Intentionally vulnerable service.py and safe counterparts
@@ -73,7 +75,7 @@ flowchart LR
 | Local tools | Python 3.11+, AWS CLI v2, Docker Buildx, `ar` |
 | Credentials | IAM role profile; CMA rejects IAM user/root credentials; no Anthropic API key |
 | AWS access | AgentCore Runtime V2 Region/AZs and the selected Claude inference profile |
-| Deployment role | CloudFormation, VPC/endpoints, IAM/PassRole, S3, ECR, AgentCore Runtime |
+| Deployment role | CloudFormation, VPC/endpoints, IAM/PassRole, S3, ECR, AgentCore Runtime; `sts:AssumeRole` on the build-assets role |
 | Image inputs | Official Linux ARM64 tool runner under its own license |
 
 Use the [User Guide](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-managed-agents-bedrock.html) for current preview availability, limits, and charges.
@@ -105,7 +107,7 @@ scripts/deploy.sh foundation \
   --output local/stack-outputs.json
 ```
 
-CloudFormation creates the VPC/subnets/endpoints, source/results buckets, immutable ECR repository, session/tool-runner roles, and attachable caller policy. AgentCore Runtime is created in Step 3.
+CloudFormation creates the VPC/subnets/endpoints, source/results buckets, immutable ECR repository, session/tool-runner roles, and attachable caller policy. It also outputs `BuildAssetsBucketName` and `BuildAssetsRoleArn` for a dedicated build-input bucket and read-only role. AgentCore Runtime is created in Step 3.
 
 The tool-runner role reads only `skills/*` and connects to CMA; it cannot write reports or change IAM/network settings. Source reads outside the designated S3 endpoint are denied, including administrator reads. Authorized uploads and cleanup remain possible.
 
@@ -117,6 +119,7 @@ On an Internet-connected preparation host, extract the [official ZIP](https://do
 python scripts/prepare-mountpoint.py --output local/mountpoint
 
 scripts/stage-assets.sh \
+  --stack "$STACK" --region "$AWS_REGION" \
   --runner-dir local/tool-runner \
   --runner-sha256 "$(shasum -a 256 local/tool-runner/bin/cma-tool-runner-linux-arm64 | cut -d ' ' -f 1)" \
   --mount-s3 local/mountpoint/mount-s3 \
@@ -124,7 +127,8 @@ scripts/stage-assets.sh \
   --libfuse local/mountpoint/libfuse.so.2 \
   --libfuse-sha256 "$(shasum -a 256 local/mountpoint/libfuse.so.2 | cut -d ' ' -f 1)" \
   --mount-licenses local/mountpoint/licenses \
-  --base-image public.ecr.aws/docker/library/python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df \
+  --base-image python:3.12.16-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df \
+  --fetch-image amazon/aws-cli:2.36.40@sha256:b6aeb95d19d7f5a8cae4eb814cb16739b6b2a4f2f46f427ada6a8c9a20d9881d \
   --output local/image-assets
 
 scripts/build-image.sh --assets local/image-assets --tag cma-security-review:local
@@ -132,12 +136,14 @@ scripts/build-image.sh --assets local/image-assets --tag cma-security-review:loc
 
 | Phase | Key points |
 |---|---|
-| Preparation | Verify pinned dependency archive checksums, record binary hashes, check ARM64 ELF, save the base image and notices |
-| Isolated build | Transfer all of `local/image-assets`; run `build-image.sh`; COPY-only Dockerfile and `--network=none` smoke test |
-| Builder selection | Current Docker context's `docker` driver; use `--builder NAME` if needed |
+| Online preparation | Check hashes/ARM64 ELF, place allowlisted binaries, notices and `network-check.py` in a tar in the dedicated S3 bucket; mirror both base images to private ECR by digest |
+| Build | S3 fetch and SHA-256 check → Python unpack with `--network=none` → COPY into the final image. The build context contains only the Dockerfile |
+| Access | Host: CloudFormation, ECR and STS; builder: permitted ECR/S3 endpoints. Keep all of `local/image-assets` with the matching sample revision; use `--builder NAME` if needed |
 | Execution | Root supervisor mounts FUSE; model-invoked tools use UID/GID `65534:65534` and the tool-runner role |
 
-Local runner hashes do not verify its release signature. Keep licensed bundles private. See [image inputs and licenses](container/THIRD_PARTY.md) for offline preparation and private-ECR mirroring.
+The host handles registry login and `sts:AssumeRole`. Only temporary `BuildAssetsRoleArn` credentials, limited to `s3:GetObject` on `build-inputs/*`, enter the S3 fetch stage as a BuildKit secret; deployment credentials stay on the host.
+
+Local runner hashes do not verify its release signature. Keep licensed bundles private. See [image inputs and licenses](container/THIRD_PARTY.md) for the S3/ECR build flow.
 
 ## Step 3: AgentCore Runtime and inputs
 

@@ -20,23 +20,3 @@ Public contracts checked December 9, 2026; SDK interfaces checked December 10.
 The investigation → separate verification → report flow draws on the [Claude Security README](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/claude-security/README.md). The plugin has its own [license](https://github.com/anthropics/claude-plugins-official/blob/main/plugins/claude-security/LICENSE); it is neither bundled nor required.
 
 The infrastructure and scripts were authored for this sample's two-stage deployment, prepared inputs and resource inventory. The reference CMA example package is AWS Content under the [AWS Intellectual Property License](https://aws.amazon.com/legal/aws-ip-license-terms/), limited to permitted CMA use—not an Apache/MIT dependency. Its source and license are neither bundled nor relicensed here.
-
-## Image inputs
-
-See [External runtime components](../container/THIRD_PARTY.md) for required assets, acquisition, licenses, checksums and offline staging.
-
-## Documentation references
-
-The README reuses these Japanese slide images from the author's Zenn article. Original slide notices are retained.
-
-| Slide | Figure |
-|---|---|
-| 26: Code-review workflow | [Investigation → verification → reports](images/example-security-scan.png). The sample receives JSON agent responses instead of the diagram's custom-tool submissions |
-| 28: Private code review | [Unwanted Internet egress](images/security-closed-why.png). Read content still reaches the model; reports and logs also need access controls |
-
-README structure and bilingual navigation follow:
-
-- [AgentCore Runtime V2 samples](https://github.com/SeongHaedu/amazon-bedrock-agentcore-runtime-v2-samples)
-- [AgentCore Gateway LLM Gateway samples](https://github.com/SeongHaedu/amazon-bedrock-agentcore-gateway-llm-gateway-samples)
-
-Their implementations, authentication and historical availability claims do not automatically apply here.

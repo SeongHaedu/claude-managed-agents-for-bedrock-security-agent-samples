@@ -62,6 +62,7 @@ class Cloud:
         self.resources = [
             resource("SourceBucket", "AWS::S3::Bucket", "owned-source"),
             resource("ResultsBucket", "AWS::S3::Bucket", "owned-results"),
+            resource("BuildAssetsBucket", "AWS::S3::Bucket", "owned-build-assets"),
             resource("ImageRepository", "AWS::ECR::Repository", "owned-images"),
             resource("RuntimeRole", "AWS::IAM::Role", "sample-runtime"),
             resource("SessionRole", "AWS::IAM::Role", "sample-session"),
@@ -71,6 +72,15 @@ class Cloud:
         self.buckets = {
             "owned-source": {"owner": FOUNDATION, "versions": [{"Key": "skills/code.py", "VersionId": "original"}], "multipart": []},
             "owned-results": {"owner": FOUNDATION, "versions": [], "multipart": []},
+            "owned-build-assets": {
+                "owner": FOUNDATION,
+                "versions": [
+                    {"Key": "build-inputs/assets.tar", "VersionId": "previous"},
+                    {"Key": "build-inputs/assets.tar", "VersionId": "current"},
+                ],
+                "delete_markers": [{"Key": "build-inputs/old.tar", "VersionId": "deleted"}],
+                "multipart": [{"Key": "build-inputs/pending.tar", "UploadId": "pending"}],
+            },
         }
         self.repository = {"owner": FOUNDATION, "images": [{"imageDigest": "sha256:" + "a" * 64, "imageTag": "runner"}]}
         self.policy = {"PolicyRoles": [{"RoleName": "operator"}]}
@@ -100,19 +110,23 @@ class Cloud:
                 raise cli_error("NoSuchBucket")
             bucket = self.buckets[name]
             if operation == "get-bucket-tagging":
-                return {"TagSet": [{"Key": "SampleStackId", "Value": bucket["owner"]}]}
+                return {"TagSet": ([{"Key": "SampleStackId", "Value": bucket["owner"]}]
+                                   if bucket["owner"] is not None else [])}
             if operation == "list-object-versions":
-                return {"Versions": copy.deepcopy(bucket["versions"])}
+                return {"Versions": copy.deepcopy(bucket["versions"]),
+                        "DeleteMarkers": copy.deepcopy(bucket.get("delete_markers", []))}
             if operation == "list-multipart-uploads":
                 return {"Uploads": copy.deepcopy(bucket["multipart"])}
             self.writes.append((service, operation, flags))
             if operation == "delete-objects":
                 objects = json.loads(flags["--delete"])["Objects"]
                 bucket["versions"] = [item for item in bucket["versions"] if item not in objects]
+                if "delete_markers" in bucket:
+                    bucket["delete_markers"] = [item for item in bucket["delete_markers"] if item not in objects]
             elif operation == "abort-multipart-upload":
                 bucket["multipart"] = [item for item in bucket["multipart"] if item["UploadId"] != flags["--upload-id"]]
             elif operation == "delete-bucket":
-                assert not bucket["versions"] and not bucket["multipart"]
+                assert not bucket["versions"] and not bucket["multipart"] and not bucket.get("delete_markers")
                 del self.buckets[name]
             else:
                 raise AssertionError(operation)
@@ -323,7 +337,8 @@ def test_original_v1_inventory_can_resume_after_foundation_deletion(cloud, monke
     assert not any(call[:2] == ("cloudformation", "delete-stack") for call in cloud.writes)
 
 
-@pytest.mark.parametrize("addition", ["object", "upload", "image", "tag", "attachment", "resource"])
+@pytest.mark.parametrize("addition", ["object", "upload", "image", "tag", "attachment", "resource",
+                                    "build_version", "build_upload", "build_delete_marker"])
 def test_resume_refuses_new_targets_before_any_mutation(cloud, monkeypatch, tmp_path, addition):
     saved = infra_cleanup.inventory(args())
     if addition == "object":
@@ -336,6 +351,12 @@ def test_resume_refuses_new_targets_before_any_mutation(cloud, monkeypatch, tmp_
         cloud.repository["images"].append({"imageDigest": "sha256:" + "a" * 64, "imageTag": "new"})
     elif addition == "attachment":
         cloud.policy["PolicyRoles"].append({"RoleName": "another"})
+    elif addition == "build_version":
+        cloud.buckets["owned-build-assets"]["versions"].append({"Key": "build-inputs/assets.tar", "VersionId": "new"})
+    elif addition == "build_upload":
+        cloud.buckets["owned-build-assets"]["multipart"].append({"Key": "build-inputs/pending.tar", "UploadId": "new"})
+    elif addition == "build_delete_marker":
+        cloud.buckets["owned-build-assets"]["delete_markers"].append({"Key": "build-inputs/old.tar", "VersionId": "new"})
     else:
         cloud.resources.append(resource("Extra", "AWS::EC2::SecurityGroup", "sg-new"))
     with pytest.raises(ValueError, match="New "):
@@ -399,6 +420,136 @@ def test_plain_execute_requires_resume_after_partial_deletion(cloud, monkeypatch
     with pytest.raises(ValueError, match="--resume"):
         execute_saved(monkeypatch, tmp_path, saved, resume=False)
     assert not cloud.writes
+
+
+def test_build_assets_inventory_and_deletion_include_versions_markers_and_uploads(cloud, monkeypatch, tmp_path):
+    plan = infra_cleanup.inventory(args())
+    bucket = next(item for item in plan["buckets"] if item["name"] == "owned-build-assets")
+    assert plan["resource_names"]["BuildAssetsBucket"] == bucket["name"]
+    assert bucket["versions"] == [
+        {"Key": "build-inputs/assets.tar", "VersionId": "current"},
+        {"Key": "build-inputs/assets.tar", "VersionId": "previous"},
+        {"Key": "build-inputs/old.tar", "VersionId": "deleted"},
+    ]
+    assert bucket["multipart"] == [{"Key": "build-inputs/pending.tar", "UploadId": "pending"}]
+    execute_saved(monkeypatch, tmp_path, plan, resume=False)
+    writes = [(operation, flags) for service, operation, flags in cloud.writes
+              if service == "s3api" and flags["--bucket"] == bucket["name"]]
+    assert [operation for operation, _ in writes] == ["abort-multipart-upload", "delete-objects", "delete-bucket"]
+    assert writes[0][1]["--key"] == bucket["multipart"][0]["Key"]
+    assert writes[0][1]["--upload-id"] == bucket["multipart"][0]["UploadId"]
+    assert json.loads(writes[1][1]["--delete"])["Objects"] == bucket["versions"]
+    assert bucket["name"] not in cloud.buckets
+
+
+@pytest.mark.parametrize("owner", [None, "another-stack"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_build_assets_ownership_is_required_before_reading_contents(cloud, owner, resume):
+    saved = infra_cleanup.inventory(args()) if resume else None
+    if resume:
+        cloud.foundation = cloud.runtime = None
+    cloud.buckets["owned-build-assets"]["owner"] = owner
+    cloud.calls.clear()
+    with pytest.raises(ValueError, match="ownership tag"):
+        infra_cleanup.inventory(args(), saved)
+    assert not any(call[0] == "s3api" and call[1] in ("list-object-versions", "list-multipart-uploads")
+                   and "owned-build-assets" in call[2] for call in cloud.calls)
+    assert not cloud.writes
+
+
+def test_build_assets_output_must_match_physical_resource(cloud):
+    cloud.foundation["Outputs"] = [{"OutputKey": "BuildAssetsBucketName", "OutputValue": "another-bucket"}]
+    with pytest.raises(ValueError, match="inconsistent.*BuildAssetsBucket"):
+        infra_cleanup.inventory(args())
+    assert not cloud.writes
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_old_inventory_without_build_assets_never_discovers_or_deletes_unrecorded_bucket(cloud, monkeypatch, tmp_path, version):
+    cloud.resources = [item for item in cloud.resources if item["LogicalResourceId"] != "BuildAssetsBucket"]
+    untouched = copy.deepcopy(cloud.buckets["owned-build-assets"])
+    saved = infra_cleanup.inventory(args())
+    assert "BuildAssetsBucket" not in saved["resource_names"]
+    if version == 1:
+        for key in ["foundation_present", "runtime_present", "ownership_resources", "resource_names",
+                    "foundation_bindings", "runtime_arn", "image_ids"]:
+            saved.pop(key)
+        saved["version"] = 1
+    cloud.foundation = cloud.runtime = None
+    cloud.calls.clear()
+    execute_saved(monkeypatch, tmp_path, saved)
+    assert cloud.buckets == {"owned-build-assets": untouched}
+    assert not any(call[0] == "s3api" and "owned-build-assets" in call[2] for call in cloud.calls)
+
+
+def test_build_assets_version_added_during_cleanup_is_preserved(cloud):
+    plan = infra_cleanup.inventory(args())
+    new_version = {"Key": "build-inputs/assets.tar", "VersionId": "concurrent"}
+    cloud.buckets["owned-build-assets"]["versions"].append(new_version)
+    with pytest.raises(ValueError, match="Bucket changed during cleanup"):
+        infra_cleanup.execute(plan)
+    assert cloud.buckets["owned-build-assets"]["versions"] == [new_version]
+    assert not any(service == "s3api" and operation == "delete-bucket" and flags["--bucket"] == "owned-build-assets"
+                   for service, operation, flags in cloud.writes)
+
+
+def test_build_assets_bucket_security_and_build_only_read_role():
+    yaml = pytest.importorskip("yaml")
+    template = yaml.load((ROOT / "infra/foundation.yaml").read_text(), Loader=yaml.BaseLoader)
+    resources = template["Resources"]
+    bucket = resources["BuildAssetsBucket"]
+    assert bucket["Type"] == "AWS::S3::Bucket"
+    assert bucket["DeletionPolicy"] == bucket["UpdateReplacePolicy"] == "Retain"
+    properties = bucket["Properties"]
+    assert properties["Tags"] == [{"Key": "SampleStackId", "Value": "AWS::StackId"}]
+    assert properties["VersioningConfiguration"] == {"Status": "Enabled"}
+    assert properties["OwnershipControls"] == {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}
+    assert properties["PublicAccessBlockConfiguration"] == {
+        "BlockPublicAcls": "true", "BlockPublicPolicy": "true",
+        "IgnorePublicAcls": "true", "RestrictPublicBuckets": "true",
+    }
+    assert properties["BucketEncryption"]["ServerSideEncryptionConfiguration"] == [
+        {"ServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}},
+    ]
+    bucket_policy = resources["BuildAssetsBucketPolicy"]["Properties"]
+    assert bucket_policy["Bucket"] == "BuildAssetsBucket"
+    assert bucket_policy["PolicyDocument"]["Statement"] == [{
+        "Sid": "TLSOnly", "Effect": "Deny", "Principal": "*", "Action": "s3:*",
+        "Resource": ["BuildAssetsBucket.Arn", "${BuildAssetsBucket.Arn}/*"],
+        "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+    }]
+    role = resources["BuildAssetsRole"]
+    assert role["Type"] == "AWS::IAM::Role"
+    assert role["Properties"]["AssumeRolePolicyDocument"]["Statement"] == [{
+        "Effect": "Allow", "Action": "sts:AssumeRole",
+        "Principal": {"AWS": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"},
+    }]
+    policies = role["Properties"]["Policies"]
+    assert len(policies) == 1
+    assert policies[0]["PolicyDocument"]["Statement"] == [{
+        "Effect": "Allow", "Action": "s3:GetObject",
+        "Resource": "${BuildAssetsBucket.Arn}/build-inputs/*",
+    }]
+    assert not role["Properties"].get("ManagedPolicyArns")
+    for logical in ["RuntimeRole", "CallerPolicy", "SessionRole", "SourceBucketPolicy"]:
+        assert "BuildAssets" not in json.dumps(resources[logical])
+    endpoint_statements = resources["S3Endpoint"]["Properties"]["PolicyDocument"]["Statement"]
+    assert endpoint_statements == [
+        {
+            "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject",
+            "Resource": [
+                "${SourceBucket.Arn}/skills/*",
+                "${BuildAssetsBucket.Arn}/build-inputs/*",
+                "arn:${AWS::Partition}:s3:::prod-${AWS::Region}-starport-layer-bucket/*",
+            ],
+        },
+        {
+            "Effect": "Allow", "Principal": "*", "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+            "Resource": "SourceBucket.Arn",
+        },
+    ]
+    assert template["Outputs"]["BuildAssetsBucketName"]["Value"] == "BuildAssetsBucket"
+    assert template["Outputs"]["BuildAssetsRoleArn"]["Value"] == "BuildAssetsRole.Arn"
 
 
 def test_stop_runtime_session_covers_runtime_and_endpoints():

@@ -1,4 +1,4 @@
-"""Prepare dependencies online, then build from an allowlisted offline context."""
+"""Stage private assets in S3, then fetch them with a BuildKit secret."""
 from __future__ import annotations
 
 import argparse
@@ -9,10 +9,12 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import tarfile
 import tempfile
 import zipfile
 
-from _common import ROOT, command, emit, run_main
+from _common import ROOT, aws, command, emit, run_main
+from deploy import image_digest, selected_foundation
 
 
 def sha256(path):
@@ -95,6 +97,31 @@ def check_notices(directory):
     return paths
 
 
+def mirror_image(region, values, source, label):
+    if not re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", source):
+        raise ValueError(f"{label} image must be pinned with @sha256:<digest>.")
+    command(["docker", "pull", "--platform", "linux/arm64", source])
+    metadata = json.loads(command(["docker", "image", "inspect", source], capture=True))[0]
+    if metadata["Architecture"] != "arm64" or metadata["Os"] != "linux":
+        raise ValueError("Build images must be Linux ARM64.")
+    tag = label + "-" + metadata["Id"].split(":")[-1]
+    digest = image_digest(region, values["RepositoryName"], tag)
+    if digest is None:
+        uri = values["RepositoryUri"] + ":" + tag
+        command(["docker", "tag", source, uri])
+        command(["docker", "push", uri])
+        digest = image_digest(region, values["RepositoryName"], tag)
+    if digest is None:
+        raise ValueError("ECR did not return the mirrored image digest.")
+    return values["RepositoryUri"] + "@" + digest
+
+
+def registry_login(region, values):
+    password = command(["aws", "--region", region, "ecr", "get-login-password"], capture=True)
+    command(["docker", "login", "--username", "AWS", "--password-stdin",
+             values["RepositoryUri"].split("/")[0]], input_text=password)
+
+
 def prepare(args):
     runner = runner_path(args.runner_dir)
     for binary, expected in [(runner, args.runner_sha256),
@@ -104,101 +131,121 @@ def prepare(args):
     notices = [(name, notice_path(args.runner_dir, name))
                for name in ["LICENSE", "NOTICE", "THIRD-PARTY-NOTICES"]]
     mount_notices = check_notices(args.mount_licenses)
-    if not re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", args.base_image):
-        raise ValueError("--base-image must be pinned with @sha256:<digest>.")
+    for image in (args.base_image, args.fetch_image):
+        if not re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", image):
+            raise ValueError("Both build images must be pinned with @sha256:<digest>.")
     if args.output.exists():
         raise ValueError("The assets destination already exists; use a new directory.")
-    # Only the preparation host needs registry access. Docker handles host
-    # credentials; none are passed through ARG/ENV, RUN, or the build context.
-    if not args.skip_base_pull:
-        command(["docker", "pull", "--platform", "linux/arm64", args.base_image])
-    metadata = json.loads(command(["docker", "image", "inspect", args.base_image], capture=True))[0]
-    if metadata["Architecture"] != "arm64" or metadata["Os"] != "linux":
-        raise ValueError("The prepared base must be Linux ARM64.")
+    foundation, values = selected_foundation(args)
+    registry_login(args.region, values)
+    base = mirror_image(args.region, values, args.base_image, "build-python")
+    fetch = mirror_image(args.region, values, args.fetch_image, "build-awscli")
     args.output.mkdir(parents=True)
     os.chmod(args.output, 0o700)
+    # Only these files enter the content-addressed bundle. No directory tree
+    # from the user's machine, AWS profile, or source repository is archived.
+    files = [
+        (runner, "cma-tool-runner"), (args.mount_s3, "mount-s3"),
+        (args.libfuse, "libfuse.so.2"), (ROOT / "scripts/network-check.py", "network-check.py"),
+        *[(path, "runner-notices/" + name) for name, path in notices],
+        *[(path, "mount-notices/" + path.relative_to(args.mount_licenses).as_posix())
+          for path in mount_notices],
+    ]
+    bundle = args.output / "assets.tar"
+    with tarfile.open(bundle, "w") as archive:
+        for path, name in files:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Build input must be a regular file: {path}")
+            info = archive.gettarinfo(str(path), arcname=name)
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            info.mtime = 0
+            info.mode = 0o644
+            with path.open("rb") as stream:
+                archive.addfile(info, stream)
+    digest = sha256(bundle)
+    key = f"build-inputs/{digest}/assets.tar"
+    aws(args.region, "s3api", "put-object", "--bucket", values["BuildAssetsBucketName"],
+        "--key", key, "--body", str(bundle), "--checksum-algorithm", "SHA256")
     context = args.output / "context"
     context.mkdir()
-    (context / "runner-notices").mkdir()
-    (context / "mount-notices").mkdir()
-    (context / "workspace").mkdir()
-    (context / "workspace/.keep").write_text("", encoding="utf-8")
-    for source, destination in [
-        (runner, "cma-tool-runner"), (args.mount_s3, "mount-s3"), (args.libfuse, "libfuse.so.2"),
-        (ROOT / "container/Dockerfile", "Dockerfile"), (ROOT / "scripts/network-check.py", "network-check.py"),
-    ]:
-        shutil.copyfile(source, context / destination)
-    for name, path in notices:
-        shutil.copyfile(path, context / "runner-notices" / name)
-    for path in mount_notices:
-        destination = context / "mount-notices" / path.relative_to(args.mount_licenses)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, destination)
-    local_base = "cma-security-python-base:" + metadata["Id"].split(":")[-1]
-    command(["docker", "tag", args.base_image, local_base])
-    command(["docker", "save", "--output", args.output / "base-image.tar", local_base])
+    shutil.copyfile(ROOT / "container/Dockerfile", context / "Dockerfile")
     manifest = {
-        "version": 1, "base_source": args.base_image, "base_image_id": metadata["Id"],
-        "local_base": local_base,
-        "files": {path.relative_to(args.output).as_posix(): sha256(path)
-                  for path in sorted(args.output.rglob("*")) if path.is_file()},
+        "version": 2, "region": args.region, "stack": args.stack,
+        "foundation_stack_id": foundation["StackId"],
+        "base_image": base, "fetch_image": fetch,
+        "artifact_s3_uri": f"s3://{values['BuildAssetsBucketName']}/{key}",
+        "artifact_sha256": digest,
+        "dockerfile_sha256": sha256(ROOT / "container/Dockerfile"),
+        "diagnostic_sha256": sha256(ROOT / "scripts/network-check.py"),
+        "inputs": {name: sha256(path) for path, name in files},
     }
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     emit({"assets": str(args.output.resolve()), "manifest": str((args.output / "manifest.json").resolve()),
-          "next": "Transfer this entire private assets directory to the offline Docker builder."})
+          "artifact_s3_uri": manifest["artifact_s3_uri"],
+          "next": "Run build-image.sh; its fetch stage reads S3 using temporary read-only credentials."})
 
 
 def verified_manifest(assets):
     manifest = json.loads((assets / "manifest.json").read_text())
-    if manifest.get("version") != 1:
-        raise ValueError("Unsupported assets manifest version.")
-    expected = manifest["files"]
-    if not isinstance(expected, dict):
-        raise ValueError("Invalid asset checksums.")
-    actual = set()
+    if manifest.get("version") != 2:
+        raise ValueError("Prepare a new S3 assets bundle with this sample revision.")
+    if not re.fullmatch(r"[a-f0-9]{64}", manifest["artifact_sha256"]):
+        raise ValueError("Invalid build bundle digest.")
     for path in assets.rglob("*"):
         if path.is_symlink():
-            raise ValueError(f"Symbolic links are forbidden in build assets: {path}")
-        if path.is_file() and path != assets / "manifest.json":
-            actual.add(path.relative_to(assets).as_posix())
-    if actual != set(expected):
-        raise ValueError("The asset file inventory changed after preparation.")
-    for relative, digest in expected.items():
-        if relative.startswith("/") or ".." in Path(relative).parts or sha256(assets / relative) != digest:
-            raise ValueError(f"Build asset checksum mismatch: {relative}")
-    # Do not accept a substituted Dockerfile or diagnostics from a different
-    # sample revision. Re-prepare assets after updating this repository.
-    for source, target in [(ROOT / "container/Dockerfile", assets / "context/Dockerfile"),
-                           (ROOT / "scripts/network-check.py", assets / "context/network-check.py")]:
-        if sha256(source) != sha256(target):
-            raise ValueError("Prepared assets were created from another sample revision; prepare them again.")
-    required = {"Dockerfile", "cma-tool-runner", "mount-s3", "libfuse.so.2", "network-check.py",
-                "runner-notices", "mount-notices", "workspace"}
-    if {path.name for path in (assets / "context").iterdir()} != required:
-        raise ValueError("The build context contains unexpected files.")
+            raise ValueError("Symbolic links are forbidden in build assets.")
+    if {path.name for path in (assets / "context").iterdir()} != {"Dockerfile"}:
+        raise ValueError("The build context must contain only the Dockerfile.")
+    if (sha256(assets / "context/Dockerfile") != manifest["dockerfile_sha256"]
+            or sha256(ROOT / "container/Dockerfile") != manifest["dockerfile_sha256"]
+            or sha256(ROOT / "scripts/network-check.py") != manifest["diagnostic_sha256"]
+            or sha256(assets / "assets.tar") != manifest["artifact_sha256"]):
+        raise ValueError("Build inputs changed; prepare a new bundle.")
     return manifest
 
 
 def build(args):
     manifest = verified_manifest(args.assets)
-    command(["docker", "load", "--input", args.assets / "base-image.tar"])
-    metadata = json.loads(command(["docker", "image", "inspect", manifest["local_base"]], capture=True))[0]
-    if metadata["Id"] != manifest["base_image_id"] or metadata["Architecture"] != "arm64":
-        raise ValueError("Loaded base identity/architecture does not match the manifest.")
-    # Use the docker driver, which shares the engine's loaded image store.
-    # A docker-container builder cannot see `docker load`'s local images.
-    builder = args.builder or command(["docker", "context", "show"], capture=True).strip()
-    inspection = command(["docker", "buildx", "inspect", builder], capture=True)
-    driver = next((line.split(":", 1)[1].strip() for line in inspection.splitlines()
-                   if line.strip().startswith("Driver:")), None)
-    if driver != "docker":
-        raise ValueError("Offline builds require --builder NAME using the docker driver for the current Docker engine.")
-    command([
-        "docker", "buildx", "build", "--builder", builder, "--pull=false", "--network=none",
-        "--platform", "linux/arm64", "--load", "--tag", args.tag,
-        "--build-arg", f"BASE_IMAGE={manifest['local_base']}",
-        "--file", args.assets / "context/Dockerfile", args.assets / "context",
-    ])
+    args.region, args.stack = manifest["region"], manifest["stack"]
+    foundation, values = selected_foundation(args)
+    expected_uri = (f"s3://{values['BuildAssetsBucketName']}/build-inputs/"
+                    f"{manifest['artifact_sha256']}/assets.tar")
+    if foundation["StackId"] != manifest["foundation_stack_id"] or manifest["artifact_s3_uri"] != expected_uri:
+        raise ValueError("Build assets do not belong to this foundation.")
+    for key in ("base_image", "fetch_image"):
+        if not re.fullmatch(re.escape(values["RepositoryUri"]) + r"@sha256:[a-f0-9]{64}", manifest[key]):
+            raise ValueError("Build images must be digests in this foundation's ECR.")
+    registry_login(args.region, values)
+    # The deployment credentials stay on the host. Only this short-lived,
+    # GetObject-only role enters BuildKit, outside the build context.
+    credentials = aws(args.region, "sts", "assume-role", "--role-arn", values["BuildAssetsRoleArn"],
+                      "--role-session-name", "cma-security-build", "--duration-seconds", "3600")["Credentials"]
+    with tempfile.TemporaryDirectory(prefix="cma-build-secret-") as directory:
+        secret = Path(directory) / "credentials"
+        with secret.open("w", encoding="utf-8") as stream:
+            os.chmod(secret, 0o600)
+            stream.write("[default]\n"
+                         f"aws_access_key_id={credentials['AccessKeyId']}\n"
+                         f"aws_secret_access_key={credentials['SecretAccessKey']}\n"
+                         f"aws_session_token={credentials['SessionToken']}\n")
+        command([
+            "docker", "buildx", "build",
+            *(["--builder", args.builder] if args.builder else []),
+            "--platform", "linux/arm64", "--load", "--tag", args.tag,
+            "--no-cache-filter", "s3",
+            "--secret", f"id=aws,src={secret}",
+            "--build-arg", f"BASE_IMAGE={manifest['base_image']}",
+            "--build-arg", f"FETCH_IMAGE={manifest['fetch_image']}",
+            "--build-arg", f"ASSETS_S3_URI={manifest['artifact_s3_uri']}",
+            "--build-arg", f"ASSETS_SHA256={manifest['artifact_sha256']}",
+            "--build-arg", f"AWS_REGION={args.region}",
+            "--file", args.assets / "context/Dockerfile", args.assets / "context",
+        ])
+    smoke_test(args)
+
+
+def smoke_test(args):
     smoke = "skipped"
     if not args.skip_smoke:
         command([
@@ -251,7 +298,9 @@ finally:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="phase", required=True)
-    stage = commands.add_parser("prepare", help="Online preparation; local files only, no AWS resource changes or pushes.")
+    stage = commands.add_parser("prepare", help="Prepare assets in the foundation's private S3 and mirror bases to ECR.")
+    stage.add_argument("--stack", required=True)
+    stage.add_argument("--region", default=os.environ.get("AWS_REGION"), required=not os.environ.get("AWS_REGION"))
     runner_source = stage.add_mutually_exclusive_group(required=True)
     runner_source.add_argument("--runner-dir", type=Path, help="Extracted official distribution.")
     runner_source.add_argument("--runner-archive", type=Path, help="Official user-downloaded runner ZIP (not redistributed).")
@@ -263,13 +312,12 @@ def main():
     stage.add_argument("--mount-licenses", type=Path, required=True)
     stage.add_argument("--base-image", required=True,
                        help="Pinned Python 3.12 Bookworm ARM64 image, from an approved registry or ECR mirror.")
-    stage.add_argument("--skip-base-pull", action="store_true",
-                       help="Use the specified digest already in the local Docker image store; no registry pull.")
+    stage.add_argument("--fetch-image", required=True, help="Pinned official AWS CLI ARM64 image for the S3 stage.")
     stage.add_argument("--output", type=Path, required=True)
-    build_parser = commands.add_parser("build", help="Copy-only final build from a complete prepared assets directory.")
+    build_parser = commands.add_parser("build", help="Build using the S3 fetch stage and temporary read-only credentials.")
     build_parser.add_argument("--assets", type=Path, required=True)
     build_parser.add_argument("--tag", required=True)
-    build_parser.add_argument("--builder", help="Docker-driver builder on the current engine; defaults to the current context name.")
+    build_parser.add_argument("--builder", help="Optional Docker Buildx builder name.")
     build_parser.add_argument("--skip-smoke", action="store_true", help="Skip local ARM64 execution if no emulator is installed.")
     args = parser.parse_args()
     if args.phase == "prepare" and args.runner_archive:

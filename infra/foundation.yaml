@@ -149,6 +149,53 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+  BuildAssetsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Tags: [{Key: SampleStackId, Value: !Ref "AWS::StackId"}]
+      VersioningConfiguration: {Status: Enabled}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  BuildAssetsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BuildAssetsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TLSOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt BuildAssetsBucket.Arn, !Sub "${BuildAssetsBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+  BuildAssetsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # The operator separately needs sts:AssumeRole on this build-only role.
+          - Effect: Allow
+            Principal: {AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadBuildInputs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${BuildAssetsBucket.Arn}/build-inputs/*"
   S3Endpoint:
     Type: AWS::EC2::VPCEndpoint
     Properties:
@@ -164,6 +211,7 @@ Resources:
             Action: s3:GetObject
             Resource:
               - !Sub "${SourceBucket.Arn}/skills/*"
+              - !Sub "${BuildAssetsBucket.Arn}/build-inputs/*"
               # Required to retrieve ECR image layers.
               - !Sub "arn:${AWS::Partition}:s3:::prod-${AWS::Region}-starport-layer-bucket/*"
           - Effect: Allow
@@ -358,6 +406,8 @@ Outputs:
   RuntimeRoleArn: {Value: !GetAtt RuntimeRole.Arn}
   SourceBucketName: {Value: !Ref SourceBucket}
   ResultsBucketName: {Value: !Ref ResultsBucket}
+  BuildAssetsBucketName: {Value: !Ref BuildAssetsBucket}
+  BuildAssetsRoleArn: {Value: !GetAtt BuildAssetsRole.Arn}
   RepositoryUri: {Value: !GetAtt ImageRepository.RepositoryUri}
   RepositoryName: {Value: !Ref ImageRepository}
   VpcId: {Value: !Ref Vpc}
